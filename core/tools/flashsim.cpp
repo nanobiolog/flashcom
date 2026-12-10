@@ -23,7 +23,7 @@ static std::vector<double> list(const char* s) {
 
 int main(int argc, char** argv) {
   int trials = 20, mod = FC_MOD_MANCHESTER;
-  double min_success = -1, jitter = 4, noise = 4, amp = 60;
+  double min_success = -1, jitter = 4, noise = 4, amp = 60, onlat = 8, offlat = 4;
   std::vector<double> fpss{30, 60}, rates{5, 8, 10, 15, 20, 25, 30}, drops{0, 0.03};
   for (int i = 1; i + 1 < argc; i += 2) {
     std::string a = argv[i];
@@ -36,6 +36,8 @@ int main(int argc, char** argv) {
     else if (a == "--jitter") jitter = std::atof(argv[i + 1]);
     else if (a == "--noise") noise = std::atof(argv[i + 1]);
     else if (a == "--amp") amp = std::atof(argv[i + 1]);
+    else if (a == "--onlat") onlat = std::atof(argv[i + 1]);
+    else if (a == "--offlat") offlat = std::atof(argv[i + 1]);
   }
   const char* msg = "N47.1234 E011.5678 ALL OK";
   int worst_fail = 0;
@@ -63,6 +65,8 @@ int main(int argc, char** argv) {
           c.noise = noise;
           c.amplitude = amp;
           c.drop_prob = drop;
+          c.on_latency_ms = onlat;
+          c.off_latency_ms = offlat;
           c.seed = (uint32_t)(t * 7919 + (int)rate * 31 + (int)fps);
           c.start_offset_ms = 50 + (t * 37) % 400;
           fc_rx* rx = fc_rx_create(nullptr);

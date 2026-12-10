@@ -178,7 +178,19 @@ class Demod {
       : rate_(rate), T0_(1e6 / rate), T_(1e6 / rate), fr_{Framer(FC_MOD_MANCHESTER), Framer(FC_MOD_PPM4)} {}
 
   float rate() const { return rate_; }
+  double period() const { return T_; }
   int syncs = 0;
+
+  // Re-target this demodulator to a measured chip period and edge bias.
+  void retune(double T, double bias) {
+    rate_ = (float)(1e6 / T);
+    T0_ = T_ = T;
+    bias0_ = bias_ = bias;
+    fr_[0].reset();
+    fr_[1].reset();
+    anchored_ = false;
+    idle_done_ = false;
+  }
   int last_mod = 0;
 
   bool receiving() const { return fr_[0].receiving() || fr_[1].receiving(); }
@@ -188,7 +200,7 @@ class Demod {
     fr_[0].reset();
     fr_[1].reset();
     T_ = T0_;
-    bias_ = 0;
+    bias_ = bias0_;
     anchored_ = false;
   }
 
@@ -239,11 +251,11 @@ class Demod {
 
  private:
   void anchor(int level) {
-    (void)level;
-    double tc = t_;
-    ref_ = tc;
+    // bias learned while locked onto something else is meaningless: restart from the
+    // configured bias (0 for fixed-rate demods, measured for preamble-locked ones)
+    bias_ = bias0_;
+    ref_ = (level == 0) ? t_ - bias_ : t_ + bias_;
     T_ = T0_;
-    bias_ = 0;  // bias learned while locked onto something else is meaningless here
     anchored_ = true;
   }
 
@@ -261,58 +273,190 @@ class Demod {
   double t_ = 0;     // absolute time of the latest edge (µs, since start)
   double ref_ = 0;   // chip boundary time at the previous edge
   double bias_ = 0;
+  double bias0_ = 0;
   bool anchored_ = false;
   bool idle_done_ = false;
   Framer fr_[2];
 };
 
+// ---------------- preamble-locked demodulator ----------------
+// Watches the run stream for the frame preamble (a steady ON/OFF alternation),
+// measures the real chip period and the on/off latency asymmetry from it, and
+// configures a Demod exactly for this sender. Works at any chip rate and
+// detects the line code (Manchester runs 2:2 chips, PPM-4 runs 1:3).
+class AutoDemod {
+ public:
+  AutoDemod() : d_(10) {}
+
+  bool locked() const { return locked_; }
+  const Demod& demod() const { return d_; }
+  int locks = 0;
+
+  void push_run(int level, double dur_us, double min_T, std::vector<Frame>& out) {
+    hist_.emplace_back(level, dur_us);
+    if (hist_.size() > 16) hist_.erase(hist_.begin());
+    if (locked_) {
+      size_t before = out.size();
+      d_.push_run(level, dur_us, out);
+      runs_++;
+      if (out.size() > before || dur_us > 20 * d_.period() || (!d_.receiving() && runs_ > 48)) unlock();
+      return;
+    }
+    detect(min_T, out);
+  }
+
+  void idle(int level, double elapsed_us, std::vector<Frame>& out) {
+    if (!locked_) return;
+    size_t before = out.size();
+    d_.idle(level, elapsed_us, out);
+    if (out.size() > before || (!level && elapsed_us > 7.5 * d_.period())) unlock();
+  }
+
+ private:
+  void unlock() {
+    locked_ = false;
+    hist_.clear();
+  }
+
+  void detect(double min_T, std::vector<Frame>& out) {
+    const size_t N = 8;
+    if (hist_.size() < N) return;
+    double on[N], off[N];
+    size_t non = 0, noff = 0;
+    for (size_t i = hist_.size() - N; i < hist_.size(); i++)
+      (hist_[i].first ? on[non++] : off[noff++]) = hist_[i].second;
+    if (non < 3 || noff < 3) return;
+    auto steady = [](const double* v, size_t n, double& mean) {
+      mean = 0;
+      for (size_t i = 0; i < n; i++) mean += v[i];
+      mean /= (double)n;
+      for (size_t i = 0; i < n; i++)
+        if (std::fabs(v[i] - mean) > 0.22 * mean) return false;
+      return true;
+    };
+    double mon, moff;
+    if (!steady(on, non, mon) || !steady(off, noff, moff)) return;
+    double T = (mon + moff) / 4.0;
+    if (T < min_T || T > 600000) return;
+    int kon = (mon / moff > 0.5) ? 2 : 1;  // Manchester preamble 2:2, PPM-4 preamble 1:3
+    int koff = 4 - kon;
+    double bias = ((moff - koff * T) - (mon - kon * T)) / 4.0;
+    if (std::fabs(bias) > 0.4 * T) return;
+    d_.retune(T, bias);
+    locked_ = true;
+    locks++;
+    runs_ = 0;
+    // replay the preamble runs we already saw through the tuned demodulator
+    for (size_t i = hist_.size() - N; i < hist_.size(); i++) d_.push_run(hist_[i].first, hist_[i].second, out);
+  }
+
+  Demod d_;
+  std::vector<std::pair<int, double>> hist_;
+  bool locked_ = false;
+  int runs_ = 0;
+};
+
 // ---------------- Morse decoder (adaptive unit) ----------------
 class MorseRx {
  public:
+  // Elements are classified when the letter ends, using a unit estimated from
+  // both ON durations (dot vs dash) and OFF gaps (the intra-letter gap is 1 unit),
+  // so a message that starts with dashes is still read correctly.
   void push_run(int level, double dur_us) {
     if (level) {
-      ons_.push_back(dur_us);
-      if (ons_.size() > 16) ons_.pop_front();
-      // split ON durations into dot / dash clusters at the largest ratio gap
-      std::vector<double> v(ons_.begin(), ons_.end());
-      std::sort(v.begin(), v.end());
-      double best = 1;
-      size_t cut = 0;
-      for (size_t i = 1; i < v.size(); i++)
-        if (v[i] / v[i - 1] > best) best = v[i] / v[i - 1], cut = i;
-      if (best > 1.8) {
-        double sum = 0;
-        for (size_t i = 0; i < cut; i++) sum += v[i];
-        unit_ = sum / cut;
-      } else if (unit_ <= 0) {
-        unit_ = v[0];
-      }
-      code_ += dur_us < 2.0 * unit_ ? '.' : '-';
-      if (code_.size() > 8) code_.clear();
+      push_hist(ons_, dur_us);
+      elems_.push_back(dur_us);
+      if (elems_.size() > 8) elems_.clear();
+      update_unit();
       return;
     }
+    if (dur_us < 3e6) push_hist(offs_, dur_us);
+    update_unit();
     if (unit_ <= 0) return;
     if (dur_us < 2.0 * unit_) return;
     emit_letter();
     if (dur_us >= 5.0 * unit_) add(' ');
   }
   const std::string& text() const { return text_; }
+  double unit() const { return unit_; }
+  void taint() { tainted_ = true; }
+
+  // After a long dark pause the transmission is over: returns the message text
+  // if it looks like real Morse (not decoded noise or data traffic).
+  bool idle(double elapsed_us, std::string& msg) {
+    if (unit_ <= 0 || (pending_.empty() && elems_.empty())) return false;
+    if (elapsed_us < std::max(12.0 * unit_, 1.4e6)) return false;
+    emit_letter();
+    std::string p = pending_;
+    pending_.clear();
+    bool tainted = tainted_;
+    tainted_ = false;
+    add(' ');
+    while (!p.empty() && p.back() == ' ') p.pop_back();
+    while (!p.empty() && p.front() == ' ') p.erase(0, 1);
+    int letters = 0, unknown = 0;
+    for (char c : p) {
+      if (c == '?') unknown++;
+      else if (c != ' ') letters++;
+    }
+    if (tainted || letters < 2 || unknown * 4 > letters) return false;
+    msg = p;
+    return true;
+  }
 
  private:
+  static void push_hist(std::deque<double>& d, double v) {
+    d.push_back(v);
+    if (d.size() > 16) d.pop_front();
+  }
+
+  // mean of the lower cluster (split at the largest ratio gap), or -1 if unimodal
+  static double lower_cluster(const std::deque<double>& d, double& minimum) {
+    std::vector<double> v(d.begin(), d.end());
+    if (v.empty()) return -1;
+    std::sort(v.begin(), v.end());
+    minimum = v[0];
+    double best = 1;
+    size_t cut = 0;
+    for (size_t i = 1; i < v.size(); i++)
+      if (v[i] / v[i - 1] > best) best = v[i] / v[i - 1], cut = i;
+    if (best < 1.8) return -1;
+    double sum = 0;
+    for (size_t i = 0; i < cut; i++) sum += v[i];
+    return sum / (double)cut;
+  }
+
+  void update_unit() {
+    double on_min = 0, off_min = 0;
+    double on_dot = lower_cluster(ons_, on_min);
+    double off_intra = lower_cluster(offs_, off_min);
+    double u = -1;
+    if (on_dot > 0) u = on_dot;
+    if (off_intra > 0 && (u < 0 || off_intra < u * 0.7)) u = off_intra;
+    if (u < 0 && !ons_.empty()) u = (unit_ > 0) ? unit_ : on_min;
+    if (u > 0) unit_ = u;
+  }
+
   void emit_letter() {
-    if (code_.empty()) return;
-    char c = morse_lookup(code_);
+    if (elems_.empty()) return;
+    std::string code;
+    for (double e : elems_) code += e < 2.0 * unit_ ? '.' : '-';
+    elems_.clear();
+    char c = morse_lookup(code);
     add(c ? c : '?');
-    code_.clear();
   }
   void add(char c) {
     if (c == ' ' && (text_.empty() || text_.back() == ' ')) return;
     text_ += c;
     if (text_.size() > 63) text_.erase(0, text_.size() - 63);
+    if (!(c == ' ' && pending_.empty())) pending_ += c;
+    if (pending_.size() > 400) pending_.erase(0, pending_.size() - 400);
   }
-  std::deque<double> ons_;
+  std::string pending_;
+  bool tainted_ = false;
+  std::deque<double> ons_, offs_;
+  std::vector<double> elems_;
   double unit_ = 0;
-  std::string code_;
   std::string text_;
 };
 
@@ -326,7 +470,7 @@ class Binarizer {
   double last_edge() const { return last_edge_; }
 
   template <class F>
-  void push(int64_t t, float v, float min_contrast, F&& emit) {
+  void push(int64_t t, float v, float min_contrast, float min_depth, F&& emit) {
     level = v;
     win_.emplace_back(t, v);
     while (!win_.empty() && t - win_.front().first > 2500000000LL) win_.pop_front();
@@ -354,8 +498,11 @@ class Binarizer {
     }
     bool bimodal = mid <= (int)(0.3 * win_.size());
     // open needs a clean two-level signal; once open, only a real loss of contrast closes it
-    if (open_) open_ = contrast >= min_contrast && contrast >= 3.0f * mad_;
-    else open_ = contrast >= min_contrast && contrast >= 4.0f * mad_ && n_mad_ >= 8 && bimodal;
+    // a real sender switches between dark and bright: require modulation depth too
+    // (a saturated static lamp wobbling at 255 is two-level noise, not a signal)
+    bool deep = contrast >= min_depth * hi;
+    if (open_) open_ = contrast >= min_contrast && contrast >= 3.0f * mad_ && contrast >= 0.6f * min_depth * hi;
+    else open_ = contrast >= min_contrast && contrast >= 4.0f * mad_ && n_mad_ >= 8 && bimodal && deep;
     if (!open_) {
       valid_ = false;
       state = 0;
@@ -406,7 +553,10 @@ struct Track {
   bool external = false;
   Binarizer bin;
   std::vector<std::unique_ptr<Demod>> demods;
+  AutoDemod autod;
   MorseRx morse;
+  int edges = 0;
+  int syncs_seen = 0;
   int frames_ok = 0;
   float lock_rate = 0;
   int lock_mod = 0;
@@ -446,7 +596,7 @@ struct fc_rx {
   std::map<uint64_t, int64_t> seen_frames;
   std::map<uint64_t, int64_t> seen_msgs;
   std::map<uint32_t, FountainSlot> fountain;
-  std::vector<uint8_t> small;
+  std::vector<uint8_t> small, prev_small, act;
   std::vector<uint8_t> visited;
 
   Track* make_track(float x, float y, bool external, int id = -1) {
@@ -468,19 +618,48 @@ struct fc_rx {
     return nullptr;
   }
 
+  double min_period(const Track& t) const { return t.external ? 50.0 : 1.6e6 / fps; }
+
   void push_run(Track& t, int level, double dur_us) {
+    t.edges++;
     bool decode = focus < 0 || focus == t.id;
     if (!decode) return;
     std::vector<Frame> frames;
+    t.autod.push_run(level, dur_us, min_period(t), frames);
     for (auto& d : t.demods) {
       if (!t.external && d->rate() > fps / 1.6) continue;
       d->push_run(level, dur_us, frames);
     }
     if (dur_us < 3e6) t.morse.push_run(level, dur_us);
+    int syncs = t.autod.demod().syncs;
+    for (auto& d : t.demods) syncs += d->syncs;
+    if (syncs != t.syncs_seen || !frames.empty()) t.morse.taint();  // this is data traffic, not Morse
+    t.syncs_seen = syncs;
     for (auto& f : frames) on_frame(t, f);
   }
 
+  void deliver_morse(Track& t, const std::string& text) {
+    auto m = std::make_unique<fc_message>();
+    std::memset(m.get(), 0, sizeof(fc_message));
+    m->track_id = t.id;
+    m->modulation = FC_MOD_MORSE;
+    m->status = FC_STATUS_PLAIN;
+    m->chip_rate = t.morse.unit() > 0 ? (float)(1e6 / t.morse.unit()) : 0.f;
+    m->frames = 1;
+    m->ts_ns = now;
+    m->len = (int32_t)std::min(text.size(), (size_t)FC_MAX_MESSAGE);
+    std::memcpy(m->data, text.data(), (size_t)m->len);
+    queue.push_back(std::move(m));
+    while (queue.size() > 64) queue.pop_front();
+  }
+
   void on_frame(Track& t, Frame& f) {
+    if (f.h.flags & FC_FLAG_FOUNTAIN) {  // packet index / count travel in the body
+      f.h.frag_idx = f.data[0];
+      f.h.frag_k = f.data[1];
+      f.data.erase(f.data.begin(), f.data.begin() + 2);
+      if (f.h.frag_k == 0) return;
+    }
     uint16_t crc = fc_crc16(f.data.data(), (int)f.data.size());
     uint64_t key = ((uint64_t)f.h.sender << 40) | ((uint64_t)f.h.seq << 32) | ((uint64_t)f.h.frag_idx << 24) |
                    ((uint64_t)f.h.chan << 16) | crc;
@@ -503,10 +682,10 @@ struct fc_rx {
   void on_fountain(Track& t, Frame& f) {
     uint32_t key = ((uint32_t)f.h.sender << 16) | ((uint32_t)f.h.seq << 8) | f.h.chan;
     FountainSlot& s = fountain[key];
-    if (s.K != f.h.frag_k || s.P != f.h.body_len || now - s.ts > 600000000000LL) {
+    if (s.K != f.h.frag_k || s.P != (int)f.data.size() || now - s.ts > 600000000000LL) {
       s = FountainSlot();
       s.K = f.h.frag_k;
-      s.P = f.h.body_len;
+      s.P = (int)f.data.size();
     }
     s.ts = now;
     if (s.done) return;
@@ -596,15 +775,20 @@ struct fc_rx {
 
   void sample_track(Track& t, int64_t ts, float v) {
     t.last_sample_ns = ts;
-    t.bin.push(ts, v, (float)cfg.min_contrast,
+    // whole-frame mode watches a room brightening (shallow modulation); point lights go dark->bright
+    float depth = cfg.mode == FC_RX_MODE_WHOLE_FRAME ? 0.04f : 0.25f;
+    t.bin.push(ts, v, (float)cfg.min_contrast, depth,
                [&](int level, double dur_us) { push_run(t, level, dur_us); });
     if (t.bin.state) t.last_seen_on = ts;
     if (t.bin.edge_valid() && (focus < 0 || focus == t.id)) {
       std::vector<Frame> frames;
       double el = ((double)ts - t.bin.last_edge()) / 1000.0;
+      t.autod.idle(t.bin.state, el, frames);
       for (auto& d : t.demods)
         if (d->rate() <= fps / 1.6) d->idle(t.bin.state, el, frames);
       for (auto& f : frames) on_frame(t, f);
+      std::string morse;
+      if (!t.bin.state && t.morse.idle(el, morse)) deliver_morse(t, morse);
     }
   }
 
@@ -632,10 +816,15 @@ struct fc_rx {
       return;
     }
 
-    // --- detection on a max-pooled image ---
+    // --- detection on a max-pooled image: bright spots OR flickering spots ---
     int s = std::max(1, w / 320);
     int sw = w / s, sh = h / s;
-    small.assign((size_t)sw * sh, 0);
+    size_t npx = (size_t)sw * sh;
+    if (prev_small.size() != npx) {
+      prev_small.assign(npx, 0);
+      act.assign(npx, 0);
+    }
+    small.assign(npx, 0);
     uint32_t hist[256] = {0};
     for (int by = 0; by < sh; by++) {
       for (int bx = 0; bx < sw; bx++) {
@@ -644,34 +833,45 @@ struct fc_rx {
           const uint8_t* row = y + (size_t)(by * s + yy) * stride + bx * s;
           for (int xx = 0; xx < s; xx++) m = std::max(m, row[xx]);
         }
-        small[(size_t)by * sw + bx] = m;
+        size_t i = (size_t)by * sw + bx;
+        small[i] = m;
         hist[m]++;
+        // flicker activity: recent frame-to-frame change, slowly decaying
+        int d = std::abs((int)m - (int)prev_small[i]);
+        int decayed = act[i] - (act[i] >> 4) - 1;
+        act[i] = (uint8_t)std::max(d, std::max(0, decayed));
+        prev_small[i] = m;
       }
     }
-    uint64_t total = (uint64_t)sw * sh, acc = 0, sum = 0;
+    uint64_t acc = 0, sum = 0;
     int p995 = 255;
     for (int i = 0; i < 256; i++) sum += (uint64_t)i * hist[i];
     for (int i = 0; i < 256; i++) {
       acc += hist[i];
-      if (acc >= total * 995 / 1000) {
+      if (acc >= npx * 995 / 1000) {
         p995 = i;
         break;
       }
     }
-    float mean = (float)sum / (float)total;
+    float mean = (float)sum / (float)npx;
     int thr = std::max({cfg.min_level, (int)mean + 24, p995 + 8});
+    const int thr_flicker = 36;
+    long max_area = cfg.max_blob_area > 0 ? cfg.max_blob_area : (long)w * h * 15 / 1000;
     struct Blob {
       float x, y;
+      double wsum;
       int area;
+      int flicker;
     };
     std::vector<Blob> blobs;
-    if (thr < 255) {
-      visited.assign(small.size(), 0);
+    {
+      visited.assign(npx, 0);
       std::vector<int> stack;
-      for (int i = 0; i < (int)small.size() && blobs.size() < 64; i++) {
-        if (visited[i] || small[i] < thr) continue;
+      auto hit = [&](int i) { return small[i] >= thr || act[i] >= thr_flicker; };
+      for (int i = 0; i < (int)npx && blobs.size() < 96; i++) {
+        if (visited[i] || !hit(i)) continue;
         double wx = 0, wy = 0, wsum = 0;
-        int area = 0;
+        int area = 0, fl = 0;
         stack.clear();
         stack.push_back(i);
         visited[i] = 1;
@@ -679,29 +879,47 @@ struct fc_rx {
           int p = stack.back();
           stack.pop_back();
           int px = p % sw, py = p / sw;
-          double wgt = small[p] - thr + 1;
+          double wgt = 1.0 + small[p] + act[p];
           wx += wgt * px;
           wy += wgt * py;
           wsum += wgt;
           area++;
+          fl = std::max(fl, (int)act[p]);
           for (int dy = -1; dy <= 1; dy++)
             for (int dx = -1; dx <= 1; dx++) {
               int nx = px + dx, ny = py + dy;
               if (nx < 0 || ny < 0 || nx >= sw || ny >= sh) continue;
               int q = ny * sw + nx;
-              if (!visited[q] && small[q] >= thr) {
+              if (!visited[q] && hit(q)) {
                 visited[q] = 1;
                 stack.push_back(q);
               }
             }
         }
-        if (area * s * s > cfg.max_blob_area) continue;
-        blobs.push_back({(float)(wx / wsum) * s + s * 0.5f, (float)(wy / wsum) * s + s * 0.5f, area});
+        if ((long)area * s * s > max_area) continue;  // street lights, moon, lit walls
+        blobs.push_back({(float)(wx / wsum) * s + s * 0.5f, (float)(wy / wsum) * s + s * 0.5f, wsum, area, fl});
+      }
+    }
+    // merge fragments of one light (bloom, lens flare split into pieces)
+    float R = (float)cfg.track_radius;
+    for (size_t i = 0; i < blobs.size(); i++) {
+      for (size_t j = i + 1; j < blobs.size();) {
+        float dx = blobs[i].x - blobs[j].x, dy = blobs[i].y - blobs[j].y;
+        if (dx * dx + dy * dy < R * R) {
+          double W = blobs[i].wsum + blobs[j].wsum;
+          blobs[i].x = (float)((blobs[i].x * blobs[i].wsum + blobs[j].x * blobs[j].wsum) / W);
+          blobs[i].y = (float)((blobs[i].y * blobs[i].wsum + blobs[j].y * blobs[j].wsum) / W);
+          blobs[i].wsum = W;
+          blobs[i].area += blobs[j].area;
+          blobs[i].flicker = std::max(blobs[i].flicker, blobs[j].flicker);
+          blobs.erase(blobs.begin() + (long)j);
+        } else {
+          j++;
+        }
       }
     }
 
     // --- association (greedy nearest) ---
-    float R = (float)cfg.track_radius;
     std::vector<bool> used(blobs.size(), false);
     for (auto& t : tracks) {
       if (t->external) continue;
@@ -718,20 +936,61 @@ struct fc_rx {
       }
       if (best >= 0) {
         used[best] = true;
+        t->last_seen_on = ts;
         t->x += 0.5f * (blobs[best].x - t->x);
         t->y += 0.5f * (blobs[best].y - t->y);
       }
     }
-    int camera_tracks = 0;
-    for (auto& t : tracks) camera_tracks += !t->external;
+    // new tracks: never next to an existing one; when full, a flickering newcomer
+    // replaces a track that never blinked
+    auto camera_tracks = [&]() {
+      int n = 0;
+      for (auto& t : tracks) n += !t->external;
+      return n;
+    };
     for (size_t b = 0; b < blobs.size(); b++) {
-      if (used[b] || camera_tracks >= cfg.max_tracks) continue;
+      if (used[b]) continue;
+      bool near = false;
+      for (auto& t : tracks) {
+        if (t->external) continue;
+        float dx = blobs[b].x - t->x, dy = blobs[b].y - t->y;
+        if (dx * dx + dy * dy < 4 * R * R) near = true;
+      }
+      if (near) continue;
+      if (camera_tracks() >= cfg.max_tracks) {
+        if (blobs[b].flicker < thr_flicker) continue;
+        auto victim = tracks.end();
+        for (auto it = tracks.begin(); it != tracks.end(); ++it) {
+          Track& t = **it;
+          if (t.external || t.id == focus || t.edges > 2 || ts - t.created_ns < 2000000000LL) continue;
+          if (victim == tracks.end() || t.created_ns < (*victim)->created_ns) victim = it;
+        }
+        if (victim == tracks.end()) continue;
+        tracks.erase(victim);
+      }
       make_track(blobs[b].x, blobs[b].y, false);
-      camera_tracks++;
+    }
+    // merge tracks that drifted onto the same light: keep the more useful one
+    for (size_t i = 0; i < tracks.size(); i++) {
+      for (size_t j = i + 1; j < tracks.size();) {
+        Track& a = *tracks[i];
+        Track& c = *tracks[j];
+        float dx = a.x - c.x, dy = a.y - c.y;
+        if (a.external || c.external || dx * dx + dy * dy >= R * R) {
+          j++;
+          continue;
+        }
+        auto score = [&](const Track& t) {
+          return (t.id == focus ? 1000000LL : 0) + t.frames_ok * 1000LL + t.edges * 10LL +
+                 (ts - t.created_ns) / 1000000000LL;
+        };
+        if (score(c) > score(a)) std::swap(tracks[i], tracks[j]);
+        tracks.erase(tracks.begin() + (long)j);
+      }
     }
 
     // --- sampling + demodulation ---
-    int r = cfg.sample_radius;
+    int r = std::max(cfg.sample_radius, s);
     for (auto& t : tracks) {
       if (t->external) continue;
       int cx = (int)std::lround(t->x), cy = (int)std::lround(t->y);
@@ -762,9 +1021,9 @@ void fc_rx_default_config(fc_rx_config* c) {
   c->max_tracks = 8;
   c->min_level = 48;
   c->min_contrast = 10;
-  c->max_blob_area = 2500;
+  c->max_blob_area = 0;  // auto: 1.5% of the frame
   c->track_radius = 24;
-  c->sample_radius = 4;
+  c->sample_radius = 5;
   c->lost_ms = 6000;
   c->roi_percent = 30;
 }
@@ -877,6 +1136,11 @@ int fc_rx_get_tracks(fc_rx* rx, fc_track_info* out, int cap) {
     i.sender = t->sender;
     i.has_sender = t->has_sender;
     i.last_on_ns = t->last_seen_on;
+    i.syncs = t->autod.demod().syncs;
+    if (t->autod.locked() && t->autod.demod().receiving()) {
+      i.receiving = 1;
+      i.progress = t->autod.demod().progress();
+    }
     for (auto& d : t->demods) {
       i.syncs += d->syncs;
       if (d->receiving()) {

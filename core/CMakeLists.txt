@@ -33,4 +33,6 @@ if(FLASHCOM_BUILD_TESTS AND CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   add_executable(flashsim tools/flashsim.cpp)
   target_link_libraries(flashsim flashcom)
   add_test(NAME flashsim_gate COMMAND flashsim --trials 10 --fps 30,60 --rates 5,8,10,15 --drops 0,0.02 --min-success 0.8)
+  # realistic phone torch: slow turn-on, fast turn-off, jitter; arbitrary rates
+  add_test(NAME flashsim_slow_torch COMMAND flashsim --trials 10 --fps 30 --rates 5,7,8,9,10 --drops 0,0.02 --jitter 10 --onlat 45 --offlat 8 --min-success 0.9)
 endif()

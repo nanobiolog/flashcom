@@ -70,8 +70,10 @@ class Hw {
 
   Future<DeviceInfo> deviceInfo() async => DeviceInfo(await _ch.invokeMethod('deviceInfo') as Map);
 
-  Future<void> torchPlay(Int32List runs, {bool loop = false, int loopGapMs = 0, int strength = 0, bool viaSession = false}) =>
+  Future<void> torchPlay(Int32List runs,
+          {bool loop = false, int loopGapMs = 0, int strength = 0, bool viaSession = false, int onLeadUs = 0}) =>
       _ch.invokeMethod('torchPlay', {
+        'onLeadUs': onLeadUs,
         'runs': runs,
         'loop': loop,
         'loopGapMs': loopGapMs,

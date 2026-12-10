@@ -25,6 +25,7 @@ class ChatEntry {
     this.frames = 1,
     this.fountain = false,
     this.via = '',
+    this.trackId = -1,
   });
 
   final bool outgoing;
@@ -38,6 +39,7 @@ class ChatEntry {
   final int frames;
   final bool fountain;
   final String via;
+  final int trackId;
 
   bool get encrypted => status == statusDecrypted || status == statusNoKey || status == statusAuthFail;
 }
@@ -48,28 +50,58 @@ class CalibPoint {
   final int expected;
   int received = 0;
   int corrected = 0;
+  bool tested = false;
+
   double get ratio => expected == 0 ? 0 : min(1, received / expected);
+  double get avgCorrected => received == 0 ? 0 : corrected / received;
+
+  /// Decoded at least 3 of 4 frames, and needed little error correction (clean margin).
+  bool get passed => ratio >= 0.75 && avgCorrected <= 3;
 }
 
 class CalibResult {
   CalibResult(this.points);
   final List<CalibPoint> points;
 
-  /// Highest rate where it and every slower rate decoded >= 2/3 of frames, minus a 15% margin.
+  /// Fastest passing rate with no tested failure below it, minus a 15% safety margin
+  /// (snapped down to a standard rate).
   double? get recommended {
+    final byRate = [...points]..sort((a, b) => a.rate.compareTo(b.rate));
     double? best;
-    for (final p in points) {
-      if (p.ratio >= 0.66) {
+    for (final p in byRate) {
+      if (!p.tested && p.received == 0) continue;
+      if (p.passed) {
         best = p.rate;
-      } else {
+      } else if (best != null || p.tested) {
         break;
       }
     }
     if (best == null) return null;
     final target = best * 0.85;
-    final passed = points.where((p) => p.rate <= best!).map((p) => p.rate).toList();
-    return passed.lastWhere((r) => r <= target, orElse: () => passed.first);
+    final candidates = standardRates.where((r) => r <= target).toList();
+    return candidates.isEmpty ? best : candidates.last;
   }
+}
+
+/// Progress of a running calibration, for countdown / progress bars.
+class CalibProgress {
+  CalibProgress(this.result, this.total, this.title);
+  final CalibResult result;
+  final Duration total; // worst case
+  final String title;
+  final DateTime start = DateTime.now();
+  double? currentRate;
+  String status = '';
+  bool done = false;
+  String? error;
+
+  Duration get elapsed => DateTime.now().difference(start);
+  Duration get remaining {
+    final r = total - elapsed;
+    return r.isNegative ? Duration.zero : r;
+  }
+
+  double get fraction => done ? 1 : min(0.99, elapsed.inMilliseconds / max(1, total.inMilliseconds));
 }
 
 /// Modulation names for the UI.
@@ -78,7 +110,9 @@ String modName(int m) => switch (m) { modPpm4 => 'PPM-4', modMorse => 'Morse', _
 class AppState extends ChangeNotifier with WidgetsBindingObserver {
   AppState();
 
-  static const _calibRepeats = 3;
+  static const _calibRepeats = 2;
+  /// Two-phone ladder: fast to slow, so the useful answer comes early.
+  static const linkLadder = <double>[20, 15, 12, 10, 8, 6, 5];
 
   late SharedPreferences _prefs;
   FlashCore? core;
@@ -92,7 +126,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   int senderId = 1;
   int modulation = modManchester;
   double chipRate = 10;
-  int fecPercent = 30;
+  int fecPercent = 25;
   bool encrypt = false;
   bool repeat = true;
   int torchStrength = 0; // 0 = default torch, >1 = Android 13 strength level
@@ -147,7 +181,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       initError = 'Native core not available on this platform';
     } else {
       rx = Rx(core!);
-      rxWhole = Rx(core!, mode: rxModeWholeFrame, minContrast: 4);
+      rxWhole = Rx(core!, mode: rxModeWholeFrame, minContrast: 3, roiPercent: 90);
       if (key != null) {
         rx!.setKey(key);
         rxWhole!.setKey(key);
@@ -172,7 +206,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     if (!p.containsKey('senderId')) p.setInt('senderId', senderId);
     modulation = p.getInt('modulation') ?? modManchester;
     chipRate = p.getDouble('chipRate') ?? 10;
-    fecPercent = p.getInt('fecPercent') ?? 30;
+    fecPercent = p.getInt('fecPercent') ?? 25;
     encrypt = p.getBool('encrypt') ?? false;
     repeat = p.getBool('repeat') ?? true;
     torchStrength = p.getInt('torchStrength') ?? 0;
@@ -248,8 +282,25 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   String get deviceKey => device?.key ?? 'unknown';
   double? get calibratedRate => (calibProfiles[deviceKey] as Map?)?['rate'] as double?;
 
+  /// How much earlier to switch the torch ON to cancel its slower turn-on (from the timing test).
+  int get torchLeadUs => ((calibProfiles[deviceKey] as Map?)?['onLeadUs'] as num?)?.toInt() ?? 0;
+
+  Future<void> saveTorchTiming(Map r) async {
+    final on = (r['onMs'] as num?)?.toDouble(), off = (r['offMs'] as num?)?.toDouble();
+    if (on == null || off == null) return;
+    final prof = Map<String, dynamic>.from((calibProfiles[deviceKey] as Map?) ?? {});
+    prof['onLeadUs'] = ((on - off).clamp(0, 60) * 1000).round();
+    prof['torchOnMs'] = on;
+    prof['torchOffMs'] = off;
+    calibProfiles[deviceKey] = prof;
+    await _prefs.setString('calib', jsonEncode(calibProfiles));
+    notifyListeners();
+  }
+
   Future<void> saveCalibration(double rate, String method) async {
-    calibProfiles[deviceKey] = {'rate': rate, 'method': method, 'at': DateTime.now().toIso8601String()};
+    final prof = Map<String, dynamic>.from((calibProfiles[deviceKey] as Map?) ?? {});
+    prof.addAll({'rate': rate, 'method': method, 'at': DateTime.now().toIso8601String()});
+    calibProfiles[deviceKey] = prof;
     await _prefs.setString('calib', jsonEncode(calibProfiles));
     update((s) => s.chipRate = rate);
   }
@@ -309,17 +360,19 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     await play(runs, loop: repeat);
   }
 
-  Future<void> play(Int32List runs, {bool loop = false, bool viaSession = false}) async {
+  Future<void> play(Int32List runs, {bool loop = false, bool viaSession = false, bool forceTorch = false}) async {
     await stopTx();
+    _activeSource = forceTorch ? LightSource.torch : source;
     txStart = DateTime.now();
     txDuration = FlashCore.duration(runs);
     txRounds = 0;
     transmitting = true;
     notifyListeners();
     try {
-      switch (source) {
+      switch (_activeSource) {
         case LightSource.torch:
-          await Hw.instance.torchPlay(runs, loop: loop, loopGapMs: 1500, strength: torchStrength, viaSession: viaSession);
+          await Hw.instance.torchPlay(runs,
+              loop: loop, loopGapMs: 1500, strength: torchStrength, viaSession: viaSession, onLeadUs: torchLeadUs);
         case LightSource.screen:
           _screenTxCtrl.add(runs);
         case LightSource.device:
@@ -332,7 +385,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
             });
           }
       }
-      if (stealthScreen && source != LightSource.screen) Hw.instance.setBrightness(0.01);
+      if (stealthScreen && _activeSource != LightSource.screen) Hw.instance.setBrightness(0.01);
     } catch (e) {
       txError = '$e';
       transmitting = false;
@@ -340,17 +393,11 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
     }
   }
 
-  /// Torch through the camera session (camera must be open) — used by the self test.
-  Future<void> playViaSession(Int32List runs) async {
-    final prev = source;
-    source = LightSource.torch;
-    await play(runs, viaSession: true);
-    source = prev;
-  }
+  LightSource _activeSource = LightSource.torch;
 
   Future<void> stopTx() async {
     if (!transmitting) return;
-    switch (source) {
+    switch (_activeSource) {
       case LightSource.torch:
         await Hw.instance.torchStop();
       case LightSource.screen:
@@ -385,7 +432,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       case 'tx':
         if (e['state'] == 'round') txRounds = e['round'] as int? ?? 0;
         if (e['state'] == 'error') txError = e['message'] as String?;
-        if (e['state'] == 'done' && source != LightSource.screen) _txDone();
+        if (e['state'] == 'done' && _activeSource == LightSource.torch) _txDone();
         notifyListeners();
       case 'camera':
         if (e['frames'] != null) cameraFrames = e['frames'] as int;
@@ -396,7 +443,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   // ---------------- receive ----------------
   Future<bool> ensureCameraPermission() => Hw.instance.requestCamera();
 
-  Future<void> startCamera({bool wholeFrame = false}) async {
+  Future<void> startCamera({bool wholeFrame = false, String? cameraOverride, bool? manualOverride, int? exposureOverride, int? isoOverride}) async {
     if (core == null || cameraBusy) return;
     cameraBusy = true;
     cameraError = null;
@@ -407,11 +454,11 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       final r = wholeFrame ? rxWhole! : rx!;
       r.reset();
       camera = await Hw.instance.cameraStart(
-        cameraId: cameraId,
+        cameraId: cameraOverride ?? cameraId,
         rxPtr: r.address,
-        manual: manualExposure,
-        exposureNs: exposureNs,
-        iso: iso,
+        manual: manualOverride ?? manualExposure,
+        exposureNs: exposureOverride ?? exposureNs,
+        iso: isoOverride ?? iso,
         zoom: zoom,
         focusInfinity: !wholeFrame,
       );
@@ -462,13 +509,27 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       tracks = rx!.tracks().where((t) => t.id < 1000).toList();
       changed = true;
     }
-    if (transmitting) changed = true;
+    if (transmitting || (calib != null && !calib!.done)) changed = true;
     if (changed) notifyListeners();
   }
 
   void _onMessage(RxMessage m) {
     if (m.isCalib) {
       _calibCtrl.add(m);
+      return;
+    }
+    if (m.modulation == modMorse) {
+      chat.add(ChatEntry(
+        outgoing: false,
+        text: utf8.decode(m.data, allowMalformed: true),
+        sender: -1,
+        time: DateTime.now(),
+        chipRate: m.chipRate,
+        modulation: modMorse,
+        via: m.trackId >= 1000 ? 'external' : 'camera',
+        trackId: m.trackId,
+      ));
+      if (!receiveVisible) unread++;
       return;
     }
     final String text;
@@ -492,6 +553,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       frames: m.frames,
       fountain: m.flags & flagFountain != 0,
       via: m.trackId >= 1000 ? 'external' : 'camera',
+      trackId: m.trackId,
     ));
     if (!receiveVisible) unread++;
   }
@@ -502,44 +564,110 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   // ---------------- calibration ----------------
-  List<double> calibRates({double? maxFps}) =>
-      standardRates.where((r) => r >= 5 && (maxFps == null || r <= maxFps / 1.6)).toList();
+  CalibProgress? calib;
+  Completer<void>? _calibCancel;
 
-  Int32List buildCalib(List<double> rates) =>
-      core!.buildCalib(rates, repeats: _calibRepeats, senderId: senderId, modulation: modulation == modPpm4 ? modPpm4 : modManchester);
+  Int32List buildCalib(List<double> rates, {int repeats = _calibRepeats}) => core!.buildCalib(rates,
+      repeats: repeats, senderId: senderId, modulation: modulation == modPpm4 ? modPpm4 : modManchester, cooldownMs: 600);
 
-  /// Collects CALIB frames for [duration]; returns per-rate success (optionally only from [fromSender]).
-  Future<CalibResult> collectCalib(List<double> rates, Duration duration, {int? fromSender, void Function(CalibResult)? onUpdate}) async {
-    final res = CalibResult([for (final r in rates) CalibPoint(r, _calibRepeats)]);
-    final sub = calibMessages.listen((m) {
-      if (fromSender != null && m.sender != fromSender) return;
-      if (m.data.length < 3) return;
-      final rate = ((m.data[1] << 8) | m.data[2]) / 10.0;
-      for (final p in res.points) {
-        if ((p.rate - rate).abs() < 0.05) {
-          p.received++;
-          p.corrected += m.corrected;
+  Duration ladderDuration(List<double> rates) => FlashCore.duration(buildCalib(rates));
+
+  void cancelCalibration() {
+    if (_calibCancel != null && !_calibCancel!.isCompleted) _calibCancel!.complete();
+  }
+
+  Future<void> _waitOrCancel(Duration d) async {
+    await Future.any([Future.delayed(d), _calibCancel!.future]);
+  }
+
+  bool get _calibCancelled => _calibCancel?.isCompleted ?? true;
+
+  StreamSubscription<RxMessage> _countCalib(CalibResult res, {int? fromSender}) => calibMessages.listen((m) {
+        if (fromSender != null && m.sender != fromSender) return;
+        if (m.data.length < 2) return;
+        final rate = ((m.data[0] << 8) | m.data[1]) / 10.0;
+        for (final p in res.points) {
+          if ((p.rate - rate).abs() < 0.05) {
+            p.received = min(p.expected, p.received + 1);
+            p.corrected += m.corrected;
+          }
         }
-      }
-      onUpdate?.call(res);
-    });
-    await Future.delayed(duration);
-    await sub.cancel();
+        notifyListeners();
+      });
+
+  /// Receiver side of the two-phone test: listens for one full ladder cycle (or until cancelled).
+  Future<CalibResult> listenForLadder() async {
+    const rates = linkLadder;
+    final res = CalibResult([for (final r in rates) CalibPoint(r, _calibRepeats)..tested = true]);
+    final total = ladderDuration(rates) + const Duration(seconds: 4);
+    calib = CalibProgress(res, total, 'Listening for the ladder');
+    _calibCancel = Completer();
+    notifyListeners();
+    final sub = _countCalib(res);
+    try {
+      await startCamera();
+      if (camera == null) throw Exception(cameraError ?? 'Camera unavailable');
+      calib!.status = 'Aim at the sender';
+      await _waitOrCancel(total);
+    } catch (e) {
+      calib!.error = '$e';
+    } finally {
+      await sub.cancel();
+      await stopCamera();
+      calib!.done = true;
+      notifyListeners();
+    }
     return res;
   }
 
-  /// Single phone: flash through the open camera session, watch the reflection.
-  Future<CalibResult> runSelfTest({void Function(CalibResult)? onUpdate}) async {
-    await startCamera(wholeFrame: true);
-    if (camera == null) throw Exception(cameraError ?? 'Camera unavailable');
-    final rates = calibRates(maxFps: camera!.maxFps);
-    final runs = buildCalib(rates);
-    await Future.delayed(const Duration(milliseconds: 800));
-    final collector = collectCalib(rates, FlashCore.duration(runs) + const Duration(seconds: 2), onUpdate: onUpdate);
-    await playViaSession(runs);
-    final res = await collector;
-    await stopTx();
-    await stopCamera();
+  /// Single phone: the front camera watches the room brighten while the real torch
+  /// blinks (falls back to the back camera + flash through the session). Rates are
+  /// tried fast-to-slow and the test stops at the first rate that decodes cleanly.
+  Future<CalibResult> runSelfTest() async {
+    final cams = device?.cameras ?? const <CameraInfo>[];
+    final front = cams.where((c) => c.facing == 'front').firstOrNull;
+    final camInfo = front ?? cams.where((c) => c.facing == 'back').firstOrNull;
+    final maxFps = camInfo?.maxFps ?? 30;
+    final rates = standardRates.where((r) => r >= 5 && r <= 20 && r <= maxFps / 1.6).toList().reversed.toList();
+    final res = CalibResult([for (final r in rates) CalibPoint(r, _calibRepeats)]);
+    final steps = [for (final r in rates) FlashCore.duration(buildCalib([r])) + const Duration(milliseconds: 1500)];
+    final total = steps.fold(Duration.zero, (a, b) => a + b) + const Duration(seconds: 2);
+    calib = CalibProgress(res, total, 'Optical self-test');
+    _calibCancel = Completer();
+    notifyListeners();
+    final sub = _countCalib(res);
+    try {
+      await startCamera(
+        wholeFrame: true,
+        cameraOverride: camInfo?.id,
+        manualOverride: camInfo?.manual ?? false,
+        exposureOverride: 8000000,
+        isoOverride: 1600,
+      );
+      if (camera == null) throw Exception(cameraError ?? 'Camera unavailable');
+      calib!.status = 'Letting the camera settle…';
+      await _waitOrCancel(const Duration(milliseconds: 1500));
+      for (var i = 0; i < rates.length && !_calibCancelled; i++) {
+        final p = res.points[i];
+        calib!.currentRate = p.rate;
+        calib!.status = 'Testing ${p.rate.toStringAsFixed(0)} Hz';
+        notifyListeners();
+        // front camera: drive the real torch; same camera as the flash: through the session
+        await play(buildCalib([p.rate]), viaSession: front == null, forceTorch: true);
+        await _waitOrCancel(steps[i]);
+        await stopTx();
+        p.tested = true;
+        if (p.received >= p.expected && p.avgCorrected <= 3) break; // fastest clean rate found
+      }
+    } catch (e) {
+      calib!.error = '$e';
+    } finally {
+      await sub.cancel();
+      await stopTx();
+      await stopCamera();
+      calib!.done = true;
+      notifyListeners();
+    }
     return res;
   }
 
@@ -587,7 +715,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
       } else if (line.startsWith('PONG')) {
         linkStatus = 'Connected: ${line.substring(4).trim()}';
         notifyListeners();
-      } else if (line == 'DONE' && source == LightSource.device && transmitting) {
+      } else if (line == 'DONE' && _activeSource == LightSource.device && transmitting) {
         _txDone();
       }
     });

@@ -94,8 +94,11 @@ inline int run_samples(fc_rx* rx, int track, const std::vector<int32_t>& runs, c
 
 struct Emitter {
   std::vector<int32_t> runs;
-  float x, y;   // position in frame
+  float x, y;           // position in frame
   Channel ch;
+  double sigma = 1.5;   // spot size (px); large = blooming close light
+  double wobble = 0;    // per-frame random displacement (hand shake), px
+  bool always_on = false;  // static lamp
 };
 
 // Render frames with several point lights; feed rx->process_frame.
@@ -107,7 +110,7 @@ inline int run_frames(fc_rx* rx, std::vector<Emitter>& em, int w, int h, const C
   for (auto& e : em) {
     Rng r2(e.ch.seed);
     ons.push_back(light_intervals(e.runs, e.ch, r2));
-    end = std::max(end, total_us(e.runs, e.ch));
+    if (!e.always_on) end = std::max(end, total_us(e.runs, e.ch));
   }
   std::vector<uint8_t> img((size_t)w * h);
   double period = 1e6 / cam.fps;
@@ -116,14 +119,15 @@ inline int run_frames(fc_rx* rx, std::vector<Emitter>& em, int w, int h, const C
     if (rng.uniform() < cam.drop_prob) continue;
     for (auto& p : img) p = (uint8_t)std::max(0.0, std::min(255.0, cam.background + rng.normal(cam.noise)));
     for (size_t k = 0; k < em.size(); k++) {
-      double cov = coverage(ons[k], hints[k], t, t + cam.exposure_ms * 1000);
+      double cov = em[k].always_on ? 1.0 : coverage(ons[k], hints[k], t, t + cam.exposure_ms * 1000);
+      double ox = em[k].wobble * (rng.uniform() * 2 - 1), oy = em[k].wobble * (rng.uniform() * 2 - 1);
       if (cov <= 0) continue;
-      // small gaussian spot, radius ~1.5 px
-      for (int dy = -3; dy <= 3; dy++)
-        for (int dx = -3; dx <= 3; dx++) {
-          int x = (int)em[k].x + dx, y = (int)em[k].y + dy;
+      int rad = (int)std::ceil(em[k].sigma * 3);
+      for (int dy = -rad; dy <= rad; dy++)
+        for (int dx = -rad; dx <= rad; dx++) {
+          int x = (int)(em[k].x + ox) + dx, y = (int)(em[k].y + oy) + dy;
           if (x < 0 || y < 0 || x >= w || y >= h) continue;
-          double g = std::exp(-(dx * dx + dy * dy) / (2 * 1.5 * 1.5));
+          double g = std::exp(-(dx * dx + dy * dy) / (2 * em[k].sigma * em[k].sigma));
           double v = img[(size_t)y * w + x] + em[k].ch.amplitude * cov * g;
           img[(size_t)y * w + x] = (uint8_t)std::min(255.0, v);
         }

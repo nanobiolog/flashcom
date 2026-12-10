@@ -110,9 +110,9 @@ typedef struct {
   int32_t max_tracks;    /* <= 16 */
   int32_t min_level;     /* absolute luma floor for detection (default 48) */
   int32_t min_contrast;  /* min on/off luma difference for a track to demodulate (default 10) */
-  int32_t max_blob_area; /* max blob area in full-res pixels (default 900) */
+  int32_t max_blob_area; /* max blob area in full-res pixels (0 = auto, 1.5% of the frame) */
   int32_t track_radius;  /* association radius in px (default 24) */
-  int32_t sample_radius; /* half size of the sampling window in px (default 4) */
+  int32_t sample_radius; /* half size of the sampling window in px (default 5) */
   int32_t lost_ms;       /* drop a track after this long without being seen ON (default 6000) */
   int32_t roi_percent;   /* WHOLE_FRAME: size of centre region in % of frame (default 30) */
 } fc_rx_config;

@@ -30,10 +30,16 @@ class LightPlayer(private val onEvent: (Map<String, Any?>) -> Unit) {
 
     val isPlaying get() = running
 
-    fun play(light: Light, runs: IntArray, loop: Boolean, loopGapMs: Int) {
+    /**
+     * @param onLeadUs switch ON this much earlier than scheduled, to cancel the torch's
+     *   slower turn-on (measured by the timing test). Clamped to 40% of the shortest run.
+     */
+    fun play(light: Light, runs: IntArray, loop: Boolean, loopGapMs: Int, onLeadUs: Int = 0) {
         stop()
         running = true
         val totalUs = runs.sumOf { abs(it).toLong() }
+        val minRun = runs.minOfOrNull { abs(it) } ?: 0
+        val lead = (onLeadUs.coerceAtLeast(0).coerceAtMost((minRun * 0.4).toInt())).toLong() * 1000L
         thread = Thread({
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
             var cur = false
@@ -49,12 +55,13 @@ class LightPlayer(private val onEvent: (Map<String, Any?>) -> Unit) {
                         if (!running) break
                         val on = r > 0
                         if (on != cur) {
+                            waitUntil(if (on) deadline - lead else deadline)
                             light.set(on)
                             cur = on
                         }
                         deadline += abs(r).toLong() * 1000L
-                        waitUntil(deadline)
                     }
+                    waitUntil(deadline)
                     rounds++
                     if (loop && running && loopGapMs > 0) {
                         if (cur) { light.set(false); cur = false }

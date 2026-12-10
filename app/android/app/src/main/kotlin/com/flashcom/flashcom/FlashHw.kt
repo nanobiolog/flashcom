@@ -77,8 +77,9 @@ class FlashHw(private val activity: Activity, engine: FlutterEngine) : MethodCha
                     val gap = call.argument<Int>("loopGapMs") ?: 0
                     val strength = call.argument<Int>("strength") ?: 0
                     val viaSession = call.argument<Boolean>("viaSession") ?: false
-                    val light: Light = if (viaSession || camera.isOpen) camera.sessionLight else TorchLight(activity, strength)
-                    player.play(light, runs, loop, gap)
+                    val onLeadUs = call.argument<Int>("onLeadUs") ?: 0
+                    val light: Light = if (viaSession) camera.sessionLight else FallbackLight(TorchLight(activity, strength), camera)
+                    player.play(light, runs, loop, gap, onLeadUs)
                     result.success(null)
                 }
 
@@ -187,5 +188,26 @@ class FlashHw(private val activity: Activity, engine: FlutterEngine) : MethodCha
         camera.stop()
         usb.dispose()
         worker.shutdown()
+    }
+}
+
+/**
+ * Uses the real torch; if the flash's camera is busy (opened by us for receiving),
+ * switches to driving the flash through the open capture session.
+ */
+class FallbackLight(private val torch: TorchLight, private val camera: CameraRx) : Light {
+    private var useSession = false
+
+    override fun set(on: Boolean) {
+        if (!useSession) {
+            try {
+                torch.set(on)
+                return
+            } catch (e: Exception) {
+                if (!camera.isOpen) throw e
+                useSession = true
+            }
+        }
+        camera.sessionLight.set(on)
     }
 }

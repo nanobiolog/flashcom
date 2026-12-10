@@ -10,31 +10,27 @@
 namespace fc {
 
 // ---------------- header ----------------
+// v2 header (5 bytes): [ver:2 | flags:4 | fec_level:2] sender seq chan body_len
 void Header::pack(uint8_t o[kHeaderLen]) const {
-  o[0] = (uint8_t)((kVersion << 5) | (flags & 0x1f));
+  o[0] = (uint8_t)((kVersion << 6) | ((flags & 0x0f) << 2) | (fec_level & 3));
   o[1] = sender;
   o[2] = seq;
   o[3] = chan;
   o[4] = body_len;
-  o[5] = nsym;
-  o[6] = frag_idx;
-  o[7] = frag_k;
 }
 
 bool Header::unpack(const uint8_t i[kHeaderLen]) {
-  if ((i[0] >> 5) != kVersion) return false;
-  flags = i[0] & 0x1f;
+  if ((i[0] >> 6) != kVersion) return false;
+  flags = (i[0] >> 2) & 0x0f;
+  fec_level = i[0] & 3;
   sender = i[1];
   seq = i[2];
   chan = i[3];
   body_len = i[4];
-  nsym = i[5];
-  frag_idx = i[6];
-  frag_k = i[7];
   if (body_len > FC_MAX_BODY) return false;
+  nsym = (uint8_t)nsym_for_level(body_len, fec_level);
   if (body_coded_len(body_len, nsym) > 255) return false;
-  if (nsym > 128) return false;
-  if ((flags & FC_FLAG_FOUNTAIN) && (frag_k == 0)) return false;
+  if ((flags & FC_FLAG_FOUNTAIN) && body_len < 3) return false;
   return true;
 }
 
@@ -46,6 +42,12 @@ int nsym_for(int data_len, int fec_percent) {
   n = std::min(n, 255 - coded);
   return std::max(0, n);
 }
+
+static const int kFecPercent[4] = {12, 25, 50, 100};
+
+int fec_level_for(int pct) { return pct <= 18 ? 0 : pct <= 37 ? 1 : pct <= 75 ? 2 : 3; }
+
+int nsym_for_level(int data_len, int level) { return nsym_for(data_len, kFecPercent[level & 3]); }
 
 // ---------------- line codes ----------------
 int chips_per_symbol(int mod) { return mod == FC_MOD_PPM4 ? 4 : 2; }
@@ -90,7 +92,7 @@ static void push_bits(int mod, uint32_t value, int nbits, std::vector<uint8_t>& 
 }
 
 void frame_chips(int mod, const Header& h, const uint8_t* data, std::vector<uint8_t>& chips) {
-  push_bits(mod, 0xAAAA, kPreambleBits, chips);
+  push_bits(mod, 0xAAA, kPreambleBits, chips);
   push_bits(mod, kSync, kSyncBits, chips);
   uint8_t hdr[kHeaderCoded];
   h.pack(hdr);
@@ -137,47 +139,50 @@ void derive_subkeys(const uint8_t key[32], Keys& k) {
   k.chan = c[0] == 0 ? 1 : c[0];
 }
 
-static void make_nonce(uint8_t n24[24], const uint8_t nonce6[6], uint8_t sender, uint8_t seq,
-                       uint8_t chan) {
+// payload = nonce(4) || XChaCha20(ct) || BLAKE2b-48 MAC. The 24 byte XChaCha nonce is
+// nonce || sender || seq || chan || 'F' || 0...: (sender, seq, 32 random bits) never repeats
+// in practice for a hand-operated link, and the short MAC is a deliberate trade-off for a
+// channel that carries a few bits per second.
+static void make_nonce(uint8_t n24[24], const uint8_t* nonce, uint8_t sender, uint8_t seq, uint8_t chan) {
   std::memset(n24, 0, 24);
-  std::memcpy(n24, nonce6, 6);
-  n24[6] = sender;
-  n24[7] = seq;
-  n24[8] = chan;
-  n24[9] = 0x46;  // 'F'
+  std::memcpy(n24, nonce, kNonceLen);
+  n24[kNonceLen] = sender;
+  n24[kNonceLen + 1] = seq;
+  n24[kNonceLen + 2] = chan;
+  n24[kNonceLen + 3] = 0x46;  // 'F'
 }
 
-static void mac8(const Keys& k, uint8_t sender, uint8_t seq, const uint8_t* nonce6,
-                 const uint8_t* ct, int len, uint8_t out[8]) {
+static void mac(const Keys& k, uint8_t sender, uint8_t seq, const uint8_t* nonce, const uint8_t* ct, int len,
+                uint8_t out[kMacLen]) {
   crypto_blake2b_ctx ctx;
-  crypto_blake2b_keyed_init(&ctx, 8, k.mac, 32);
+  crypto_blake2b_keyed_init(&ctx, kMacLen, k.mac, 32);
   uint8_t ad[3] = {sender, seq, k.chan};
   crypto_blake2b_update(&ctx, ad, 3);
-  crypto_blake2b_update(&ctx, nonce6, 6);
+  crypto_blake2b_update(&ctx, nonce, kNonceLen);
   crypto_blake2b_update(&ctx, ct, (size_t)len);
   crypto_blake2b_final(&ctx, out);
 }
 
-void seal(const Keys& k, uint8_t sender, uint8_t seq, const uint8_t nonce6[6], const uint8_t* plain,
+void seal(const Keys& k, uint8_t sender, uint8_t seq, const uint8_t nonce[kNonceLen], const uint8_t* plain,
           int len, uint8_t* out) {
   uint8_t n24[24];
-  make_nonce(n24, nonce6, sender, seq, k.chan);
-  std::memcpy(out, nonce6, 6);
-  crypto_chacha20_x(out + 6, plain, (size_t)len, k.enc, n24, 0);
-  mac8(k, sender, seq, nonce6, out + 6, len, out + 6 + len);
+  make_nonce(n24, nonce, sender, seq, k.chan);
+  std::memcpy(out, nonce, kNonceLen);
+  crypto_chacha20_x(out + kNonceLen, plain, (size_t)len, k.enc, n24, 0);
+  mac(k, sender, seq, nonce, out + kNonceLen, len, out + kNonceLen + len);
 }
 
 int open(const Keys& k, uint8_t sender, uint8_t seq, const uint8_t* in, int len, uint8_t* out) {
   if (len < kCryptoOverhead) return -1;
   int n = len - kCryptoOverhead;
-  uint8_t m[8];
-  mac8(k, sender, seq, in, in + 6, n, m);
+  uint8_t m[kMacLen];
+  mac(k, sender, seq, in, in + kNonceLen, n, m);
   uint8_t diff = 0;
-  for (int i = 0; i < 8; i++) diff |= (uint8_t)(m[i] ^ in[6 + n + i]);
+  for (int i = 0; i < kMacLen; i++) diff |= (uint8_t)(m[i] ^ in[kNonceLen + n + i]);
   if (diff) return -1;
   uint8_t n24[24];
   make_nonce(n24, in, sender, seq, k.chan);
-  crypto_chacha20_x(out, in + 6, (size_t)n, k.enc, n24, 0);
+  crypto_chacha20_x(out, in + kNonceLen, (size_t)n, k.enc, n24, 0);
   return n;
 }
 
@@ -293,7 +298,7 @@ int fc_build_message(const fc_tx_params* p, const uint8_t* key, const uint8_t* r
     Keys k;
     derive_subkeys(key, k);
     uint8_t nonce[8];
-    fill_random(nonce, 6, random8);
+    fill_random(nonce, kNonceLen, random8);
     h.flags |= FC_FLAG_ENC;
     h.chan = k.chan;
     seal(k, h.sender, h.seq, nonce, msg, len, data);
@@ -301,7 +306,8 @@ int fc_build_message(const fc_tx_params* p, const uint8_t* key, const uint8_t* r
     std::memcpy(data, msg, (size_t)len);
   }
   h.body_len = (uint8_t)body;
-  h.nsym = (uint8_t)nsym_for(body, p->fec_percent);
+  h.fec_level = (uint8_t)fec_level_for(p->fec_percent);
+  h.nsym = (uint8_t)nsym_for_level(body, h.fec_level);
   std::vector<int32_t> out;
   append_frame(p->modulation, h, data, p->chip_rate, out);
   return copy_out(out, runs, cap);
@@ -311,7 +317,7 @@ int fc_build_fountain(const fc_tx_params* p, const uint8_t* key, const uint8_t* 
                       const uint8_t* msg, int len, int packet_size, int n_packets, int32_t* runs,
                       int cap) {
   if (!p || !runs || len <= 0 || !msg || p->chip_rate <= 0) return FC_ERR_ARG;
-  if (packet_size < 4 || packet_size > FC_MAX_BODY) return FC_ERR_ARG;
+  if (packet_size < 4 || packet_size > FC_MAX_BODY - 2) return FC_ERR_ARG;
   if (p->modulation == FC_MOD_MORSE) return FC_ERR_ARG;
   if (len > FC_MAX_MESSAGE - kCryptoOverhead - 2) return FC_ERR_TOO_LONG;
   Header base;
@@ -323,7 +329,7 @@ int fc_build_fountain(const fc_tx_params* p, const uint8_t* key, const uint8_t* 
     Keys k;
     derive_subkeys(key, k);
     uint8_t nonce[8];
-    fill_random(nonce, 6, random8);
+    fill_random(nonce, kNonceLen, random8);
     m.resize((size_t)len + kCryptoOverhead);
     seal(k, base.sender, base.seq, nonce, msg, len, m.data());
     base.flags |= FC_FLAG_ENC;
@@ -342,24 +348,24 @@ int fc_build_fountain(const fc_tx_params* p, const uint8_t* key, const uint8_t* 
   buf.resize((size_t)K * packet_size, 0);
   std::vector<uint8_t> xs(K), coef(K);
   for (int i = 0; i < K; i++) xs[i] = (uint8_t)i;
-  base.body_len = (uint8_t)packet_size;
-  base.nsym = (uint8_t)nsym_for(packet_size, p->fec_percent);
-  base.frag_k = (uint8_t)K;
+  base.body_len = (uint8_t)(packet_size + 2);
+  base.fec_level = (uint8_t)fec_level_for(p->fec_percent);
+  base.nsym = (uint8_t)nsym_for_level(base.body_len, base.fec_level);
   std::vector<int32_t> out;
-  std::vector<uint8_t> pkt(packet_size);
+  std::vector<uint8_t> body((size_t)packet_size + 2);
+  uint8_t* pkt = body.data() + 2;
   for (int j = 0; j < n_packets; j++) {
+    body[0] = (uint8_t)j;  // packet index
+    body[1] = (uint8_t)K;  // packets needed
     if (j < K) {
-      std::memcpy(pkt.data(), &buf[(size_t)j * packet_size], packet_size);
+      std::memcpy(pkt, &buf[(size_t)j * packet_size], packet_size);
     } else {
       lagrange_coeffs(xs.data(), K, (uint8_t)j, coef.data());
-      std::fill(pkt.begin(), pkt.end(), 0);
+      std::fill(pkt, pkt + packet_size, 0);
       for (int i = 0; i < K; i++)
-        for (int b = 0; b < packet_size; b++)
-          pkt[b] ^= gf_mul(coef[i], buf[(size_t)i * packet_size + b]);
+        for (int b = 0; b < packet_size; b++) pkt[b] ^= gf_mul(coef[i], buf[(size_t)i * packet_size + b]);
     }
-    Header h = base;
-    h.frag_idx = (uint8_t)j;
-    append_frame(p->modulation, h, pkt.data(), p->chip_rate, out);
+    append_frame(p->modulation, base, body.data(), p->chip_rate, out);
   }
   return copy_out(out, runs, cap);
 }
@@ -395,26 +401,20 @@ int fc_build_calib(const float* rates, int n_rates, int repeats, uint8_t modulat
   if (modulation == FC_MOD_MORSE) return FC_ERR_ARG;
   std::vector<int32_t> out;
   for (int r = 0; r < n_rates; r++) {
-    uint8_t payload[11];
-    payload[0] = (uint8_t)r;
+    // short test frame: payload = rate in 0.1 Hz; seq = ladder index; chan = repeat index
+    uint8_t payload[2];
     int deci = (int)std::lround(rates[r] * 10);
-    payload[1] = (uint8_t)(deci >> 8);
-    payload[2] = (uint8_t)(deci & 0xff);
-    uint8_t lfsr = (uint8_t)(0x5A ^ r);
-    for (int i = 3; i < 11; i++) {
-      for (int b = 0; b < 8; b++) {
-        uint8_t bit = (uint8_t)(((lfsr >> 7) ^ (lfsr >> 5) ^ (lfsr >> 4) ^ (lfsr >> 3)) & 1);
-        lfsr = (uint8_t)((lfsr << 1) | bit);
-      }
-      payload[i] = lfsr;
-    }
+    payload[0] = (uint8_t)(deci >> 8);
+    payload[1] = (uint8_t)(deci & 0xff);
     for (int k = 0; k < repeats; k++) {
       Header h;
       h.flags = FC_FLAG_CALIB;
       h.sender = sender_id;
-      h.seq = (uint8_t)(r * 16 + k);
+      h.seq = (uint8_t)r;
+      h.chan = (uint8_t)k;
       h.body_len = sizeof payload;
-      h.nsym = 6;
+      h.fec_level = 0;
+      h.nsym = (uint8_t)nsym_for_level(h.body_len, 0);
       append_frame(modulation, h, payload, rates[r], out);
     }
     append_run(out, -cooldown_ms * 1000);

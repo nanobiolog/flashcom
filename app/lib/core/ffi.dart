@@ -25,7 +25,10 @@ const int rxModeTrack = 0;
 const int rxModeWholeFrame = 1;
 
 const int maxBody = 200;
-const int cryptoOverhead = 14;
+const int cryptoOverhead = 10;
+
+/// Reed–Solomon parity levels carried in the frame header.
+const List<int> fecLevels = [12, 25, 50, 100];
 
 /// Chip rates the receiver bank listens on. Transmit rates should be one of these.
 const List<double> standardRates = [4, 5, 6, 8, 10, 12, 15, 20, 25, 30, 40, 50, 60];
@@ -347,7 +350,7 @@ class FlashCore {
         ..fecPercent = fecPercent
         ..flags = 0
         ..chipRate = chipRate;
-      final cap = n * (_capacity(packetSize) + 64);
+      final cap = n * (_capacity(packetSize + 2) + 64);
       final out = a<Int32>(cap);
       final m = a<Uint8>(max(1, msg.length));
       m.asTypedList(msg.length).setAll(0, msg);
@@ -418,7 +421,7 @@ class FlashError implements Exception {
 
 /// A receiver instance (lives for the app lifetime; the camera thread holds its address).
 class Rx {
-  Rx(this.core, {int mode = rxModeTrack, int maxTracks = 8, int minContrast = 10, int maxBlobArea = 2500}) {
+  Rx(this.core, {int mode = rxModeTrack, int maxTracks = 8, int minContrast = 10, int maxBlobArea = 0, int roiPercent = 30}) {
     using((a) {
       final c = a<FcRxConfig>();
       core.rxDefaultConfig(c);
@@ -426,7 +429,8 @@ class Rx {
         ..mode = mode
         ..maxTracks = maxTracks
         ..minContrast = minContrast
-        ..maxBlobArea = maxBlobArea;
+        ..maxBlobArea = maxBlobArea
+        ..roiPercent = roiPercent;
       _ptr = core.rxCreate(c);
     });
   }

@@ -42,7 +42,7 @@ class _SettingsSheetState extends State<SettingsSheet> {
     final maxStrength = s.device?.torchMaxStrength ?? 1;
     return ListView(padding: const EdgeInsets.fromLTRB(20, 0, 20, 32), children: [
       Text('Link settings', style: Theme.of(context).textTheme.titleLarge),
-      Text('Both phones must use the same modulation. The receiver detects the rate automatically.',
+      Text('The receiver detects the rate and modulation automatically.',
           style: TextStyle(color: cs.onSurfaceVariant, fontSize: 13)),
       const SectionTitle('Light source'),
       SegmentedButton<LightSource>(
@@ -114,21 +114,16 @@ class _SettingsSheetState extends State<SettingsSheet> {
       ),
       if (s.modulation != modMorse) ...[
         const SectionTitle('Error correction'),
-        Row(children: [
-          Expanded(
-            child: Slider(
-              value: s.fecPercent.toDouble(),
-              min: 10,
-              max: 100,
-              divisions: 9,
-              label: '${s.fecPercent}%',
-              onChanged: (v) => s.update((s) => s.fecPercent = v.round()),
-            ),
-          ),
-          SizedBox(width: 50, child: Text('${s.fecPercent}%')),
-        ]),
-        Text('Reed–Solomon parity. More = survives more glitches, but longer air time.',
-            style: TextStyle(color: cs.onSurfaceVariant, fontSize: 13)),
+        SegmentedButton<int>(
+          segments: [for (final l in fecLevels) ButtonSegment(value: l, label: Text('$l%'))],
+          selected: {fecLevels.lastWhere((l) => l <= s.fecPercent, orElse: () => fecLevels.first)},
+          onSelectionChanged: (v) => s.update((s) => s.fecPercent = v.first),
+        ),
+        Padding(
+          padding: const EdgeInsets.only(top: 6),
+          child: Text('Reed–Solomon parity. More parity survives more glitches but takes longer to send. 25% is a good default.',
+              style: TextStyle(color: cs.onSurfaceVariant, fontSize: 13)),
+        ),
       ],
       SwitchListTile(
         contentPadding: EdgeInsets.zero,

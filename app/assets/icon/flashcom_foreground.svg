@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- FlashCom icon: a lightning bolt (the flash) broadcasting arcs written in Morse
+       dots and dashes (light that carries data), on a night-sky tile. -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1C2433"/>
+      <stop offset="1" stop-color="#07090D"/>
+    </linearGradient>
+    <radialGradient id="halo" cx="0.42" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#FFB300" stop-opacity="0.35"/>
+      <stop offset="1" stop-color="#FFB300" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="bolt" x1="0" y1="0" x2="0.4" y2="1">
+      <stop offset="0" stop-color="#FFE082"/>
+      <stop offset="0.55" stop-color="#FFB300"/>
+      <stop offset="1" stop-color="#FF6F00"/>
+    </linearGradient>
+    <filter id="glow" x="-50%" y="-50%" width="200%" height="200%">
+      <feGaussianBlur stdDeviation="18" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+  <g transform="translate(512 512) scale(0.64) translate(-512 -512)">
+  <g id="art">
+    <circle cx="430" cy="512" r="380" fill="url(#halo)"/>
+    <g fill="none" stroke="#FFC107" stroke-linecap="round" stroke-width="40">
+      <!-- inner arc: dash dash -->
+      <path d="M 646 382 A 220 220 0 0 1 646 642" stroke-dasharray="105 52" stroke-dashoffset="-8"/>
+      <!-- middle arc: dot dash dot -->
+      <path d="M 700 306 A 310 310 0 0 1 700 718" stroke-dasharray="2 64 110 64 2 64 110 64" stroke-opacity="0.78"/>
+      <!-- outer arc: dots -->
+      <path d="M 752 230 A 400 400 0 0 1 752 794" stroke-dasharray="2 62" stroke-opacity="0.5"/>
+    </g>
+    <path filter="url(#glow)" fill="url(#bolt)" stroke="#FFF3D6" stroke-width="10" stroke-linejoin="round"
+          d="M 498 150 L 262 566 L 430 566 L 368 874 L 640 448 L 468 448 L 560 150 Z"/>
+  </g>
+  </g>
+</svg>

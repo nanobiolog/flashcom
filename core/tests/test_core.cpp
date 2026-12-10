@@ -1,4 +1,5 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <cmath>
 #include <cstring>
 #include <random>
 #include <string>
@@ -214,7 +215,7 @@ TEST_CASE("calibration ladder decodes up to the camera limit") {
   int ok[6] = {0};
   for (auto& m : ms) {
     REQUIRE((m.flags & FC_FLAG_CALIB) != 0);
-    ok[m.data[0]]++;
+    ok[m.seq]++;
   }
   INFO("ok=" << ok[0] << "," << ok[1] << "," << ok[2] << "," << ok[3] << "," << ok[4] << "," << ok[5]);
   CHECK(ok[0] == 2);
@@ -316,4 +317,109 @@ TEST_CASE("calibration ladder is robust across noise realisations") {
     fc_rx_destroy(rx);
   }
   CHECK(ok >= 76);  // 80 frames sent in total
+}
+
+TEST_CASE("blooming close light with hand shake stays one track") {
+  auto p = params(FC_MOD_MANCHESTER, 10);
+  std::vector<sim::Emitter> em(1);
+  em[0].runs = build(p, nullptr, "one light only");
+  em[0].x = 160;
+  em[0].y = 120;
+  em[0].sigma = 6;  // big bloom, saturates a ~30 px disc
+  em[0].wobble = 4;
+  em[0].ch.amplitude = 400;
+  sim::Channel cam;
+  cam.fps = 30;
+  fc_rx* rx = fc_rx_create(nullptr);
+  sim::run_frames(rx, em, 320, 240, cam);
+  fc_track_info ti[16];
+  int nt = fc_rx_get_tracks(rx, ti, 16);
+  CHECK(nt == 1);
+  auto got = drain(rx);
+  REQUIRE(got.size() == 1);
+  CHECK(got[0] == "one light only");
+  fc_rx_destroy(rx);
+}
+
+TEST_CASE("static lamps cannot block a blinking sender") {
+  auto p = params(FC_MOD_MANCHESTER, 10);
+  std::vector<sim::Emitter> em;
+  for (int i = 0; i < 6; i++) {  // street lamps fill every track slot first
+    sim::Emitter lamp;
+    lamp.runs = {1000};
+    lamp.always_on = true;
+    lamp.x = 30.f + 45.f * i;
+    lamp.y = 30;
+    lamp.ch.amplitude = 200;
+    em.push_back(lamp);
+  }
+  sim::Emitter tx;
+  tx.runs = build(p, nullptr, "behind the lamps");
+  tx.x = 200;
+  tx.y = 190;
+  tx.ch.start_offset_ms = 3000;
+  tx.ch.amplitude = 150;
+  em.push_back(tx);
+  sim::Channel cam;
+  cam.fps = 30;
+  fc_rx_config cfg;
+  fc_rx_default_config(&cfg);
+  cfg.max_tracks = 4;
+  fc_rx* rx = fc_rx_create(&cfg);
+  sim::run_frames(rx, em, 320, 240, cam);
+  std::vector<fc_message> ms;
+  auto got = drain(rx, &ms);
+  REQUIRE(got.size() == 1);
+  CHECK(got[0] == "behind the lamps");
+  fc_rx_destroy(rx);
+}
+
+TEST_CASE("auto lock: arbitrary chip rate with a slow, asymmetric torch") {
+  for (int mod : {FC_MOD_MANCHESTER, FC_MOD_PPM4}) {
+    auto p = params(mod, 7.3f);  // not one of the standard rates
+    auto runs = build(p, nullptr, "slow torch phone");
+    sim::Channel c;
+    c.fps = 30;
+    c.exposure_ms = 8;
+    c.on_latency_ms = 55;  // typical slow torch turn-on
+    c.off_latency_ms = 6;
+    c.jitter_ms = 8;
+    fc_rx* rx = fc_rx_create(nullptr);
+    sim::run_samples(rx, 1, runs, c);
+    std::vector<fc_message> ms;
+    auto got = drain(rx, &ms);
+    INFO("mod=" << mod);
+    REQUIRE(got.size() == 1);
+    CHECK(got[0] == "slow torch phone");
+    CHECK(ms[0].modulation == mod);
+    CHECK(std::fabs(ms[0].chip_rate - 7.3f) < 0.4f);  // measured from the preamble
+    fc_rx_destroy(rx);
+  }
+}
+
+TEST_CASE("morse transmissions become messages, data traffic does not") {
+  std::vector<int32_t> runs(4096);
+  int n = fc_build_morse("MEET AT DAWN", 6, runs.data(), (int)runs.size());
+  runs.resize(n);
+  fc_rx* rx = fc_rx_create(nullptr);
+  sim::Channel c;
+  c.fps = 30;
+  sim::run_samples(rx, 1, runs, c);
+  std::vector<fc_message> ms;
+  auto got = drain(rx, &ms);
+  REQUIRE(got.size() == 1);
+  CHECK(got[0] == "MEET AT DAWN");
+  CHECK(ms[0].modulation == FC_MOD_MORSE);
+  fc_rx_destroy(rx);
+
+  // a Manchester frame must not also produce a Morse message
+  auto p = params(FC_MOD_MANCHESTER, 10);
+  auto data = build(p, nullptr, "data frame");
+  rx = fc_rx_create(nullptr);
+  sim::run_samples(rx, 1, data, c);
+  ms.clear();
+  got = drain(rx, &ms);
+  REQUIRE(got.size() == 1);
+  CHECK(ms[0].modulation == FC_MOD_MANCHESTER);
+  fc_rx_destroy(rx);
 }

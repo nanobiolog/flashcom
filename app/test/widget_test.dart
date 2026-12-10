@@ -4,21 +4,29 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
-  test('calibration recommends the fastest consistently passing rate with margin', () {
-    final r = CalibResult([
-      CalibPoint(5, 3)..received = 3,
-      CalibPoint(10, 3)..received = 3,
-      CalibPoint(15, 3)..received = 3,
-      CalibPoint(20, 3)..received = 2,
-      CalibPoint(30, 3)..received = 0,
-      CalibPoint(40, 3)..received = 3, // isolated pass above a failure is ignored
-    ]);
-    // best passing chain ends at 20 Hz; 15% margin -> 17 Hz -> snaps down to 15 Hz
-    expect(r.recommended, 15);
+  CalibPoint pt(double rate, int received, {int corrected = 0}) =>
+      CalibPoint(rate, 2)
+        ..tested = true
+        ..received = received
+        ..corrected = corrected;
+
+  test('calibration: fastest clean rate with a 15% margin, snapped to a standard rate', () {
+    final r = CalibResult([pt(20, 0), pt(15, 2), pt(12, 2), pt(10, 2)]);
+    expect(r.recommended, 12); // 15 * 0.85 = 12.75 -> 12
   });
 
-  test('no rate passes', () {
-    final r = CalibResult([CalibPoint(5, 3)..received = 1]);
+  test('calibration: a rate that needs heavy error correction does not pass', () {
+    final r = CalibResult([pt(15, 2, corrected: 12), pt(12, 2), pt(10, 2)]);
+    expect(r.recommended, 10);
+  });
+
+  test('calibration: early-stopped self test (untested slow rates) still recommends', () {
+    final r = CalibResult([pt(15, 0), pt(12, 2), CalibPoint(10, 2), CalibPoint(8, 2)]);
+    expect(r.recommended, 10);
+  });
+
+  test('calibration: nothing passed', () {
+    final r = CalibResult([pt(10, 0), pt(5, 1)]);
     expect(r.recommended, isNull);
   });
 

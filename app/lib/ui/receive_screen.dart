@@ -26,84 +26,106 @@ class _ReceiveScreenState extends State<ReceiveScreen> {
 
     return Column(children: [
       Padding(
-        padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-        child: _Viewfinder(state: s),
+        padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
+        child: _Viewfinder(state: s, compact: _showControls),
       ),
-      Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 16),
-        child: Row(children: [
-          Expanded(
-            child: Text(
-              s.camera == null
-                  ? (s.cameraError ?? (s.cameraBusy ? 'Starting camera…' : 'Camera off'))
-                  : '${s.tracks.length} light${s.tracks.length == 1 ? '' : 's'} · ${s.rx?.fps.toStringAsFixed(0) ?? '-'} fps · tap a light to lock on',
-              style: TextStyle(color: s.cameraError != null ? cs.error : cs.onSurfaceVariant, fontSize: 13),
-            ),
-          ),
-          IconButton(
-            tooltip: 'Camera controls',
-            icon: Icon(_showControls ? Icons.expand_less_rounded : Icons.tune_rounded),
-            onPressed: () => setState(() => _showControls = !_showControls),
-          ),
-          IconButton(
-            tooltip: s.camera == null ? 'Start' : 'Stop',
-            icon: Icon(s.camera == null ? Icons.play_arrow_rounded : Icons.stop_rounded),
-            onPressed: () => s.camera == null ? s.startCamera() : s.stopCamera(),
-          ),
-        ]),
-      ),
-      if (_showControls) _CameraControls(state: s),
-      if (s.tracks.isNotEmpty)
-        SizedBox(
-          height: 64,
-          child: ListView(
-            scrollDirection: Axis.horizontal,
-            padding: const EdgeInsets.symmetric(horizontal: 16),
-            children: [for (final t in s.tracks) _TrackChip(track: t, focused: t.id == s.focusTrack, onTap: () => s.setFocus(t.id))],
-          ),
-        ),
-      if (morseTrack.isNotEmpty)
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
-          child: Row(children: [
-            Icon(Icons.more_horiz_rounded, size: 18, color: cs.onSurfaceVariant),
-            const SizedBox(width: 6),
-            Expanded(
-              child: Text('Morse #${morseTrack.first.id}: ${morseTrack.first.morse}',
-                  maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontFamily: 'monospace')),
-            ),
-          ]),
-        ),
       Expanded(
-        child: incoming.isEmpty
-            ? Center(
-                child: Padding(
-                  padding: const EdgeInsets.all(32),
-                  child: Text(
-                    'Point the camera at the sender\'s light.\nAt night use zoom / telephoto and keep the phone steady.',
-                    textAlign: TextAlign.center,
-                    style: TextStyle(color: cs.onSurfaceVariant),
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+          children: [
+            Row(children: [
+              Expanded(
+                child: Text(
+                  s.camera == null
+                      ? (s.cameraError ?? (s.cameraBusy ? 'Starting camera…' : 'Camera off'))
+                      : '${s.tracks.length} light${s.tracks.length == 1 ? '' : 's'} · ${s.rx?.fps.toStringAsFixed(0) ?? '-'} fps · rate & modulation auto',
+                  style: TextStyle(color: s.cameraError != null ? cs.error : cs.onSurfaceVariant, fontSize: 13),
+                ),
+              ),
+              IconButton(
+                tooltip: 'Camera controls',
+                icon: Icon(_showControls ? Icons.expand_less_rounded : Icons.tune_rounded),
+                onPressed: () => setState(() => _showControls = !_showControls),
+              ),
+              IconButton(
+                tooltip: s.camera == null ? 'Start' : 'Stop',
+                icon: Icon(s.camera == null ? Icons.play_arrow_rounded : Icons.stop_rounded),
+                onPressed: () => s.camera == null ? s.startCamera() : s.stopCamera(),
+              ),
+            ]),
+            if (_showControls) _CameraControls(state: s),
+            if (s.tracks.isNotEmpty)
+              SizedBox(
+                height: 60,
+                child: ListView(
+                  scrollDirection: Axis.horizontal,
+                  children: [for (final t in s.tracks) _TrackChip(track: t, focused: t.id == s.focusTrack, onTap: () => s.setFocus(t.id))],
+                ),
+              ),
+            if (morseTrack.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.only(top: 4, bottom: 4),
+                child: Row(children: [
+                  Icon(Icons.more_horiz_rounded, size: 18, color: cs.onSurfaceVariant),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text('Morse #${morseTrack.first.id}: ${morseTrack.first.morse}',
+                        maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontFamily: 'monospace')),
                   ),
+                ]),
+              ),
+            if (incoming.isEmpty)
+              Padding(
+                padding: const EdgeInsets.all(28),
+                child: Text(
+                  'Point the camera at the sender\'s light. Rate and modulation (Manchester, PPM or Morse) are detected automatically.\n'
+                  'At night, use zoom or the tele lens and keep the phone steady.',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: cs.onSurfaceVariant),
                 ),
               )
-            : ListView(
-                reverse: true,
-                padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
-                children: [for (final c in incoming) ChatBubble(entry: c)],
-              ),
+            else ...[
+              Row(children: [
+                Text('Messages', style: Theme.of(context).textTheme.titleSmall),
+                const Spacer(),
+                TextButton(onPressed: s.clearChat, child: const Text('Clear')),
+              ]),
+              for (final c in incoming) ChatBubble(entry: c),
+            ],
+          ],
+        ),
       ),
     ]);
   }
 }
 
+/// Maps a point in sensor-buffer coordinates to normalised display coordinates.
+/// The preview texture already shows the image rotated by the sensor orientation.
+Offset _toView(double x, double y, CameraSession c) {
+  final w = c.width.toDouble(), h = c.height.toDouble();
+  switch (c.sensorOrientation % 360) {
+    case 90:
+      return Offset((h - y) / h, x / w);
+    case 180:
+      return Offset((w - x) / w, (h - y) / h);
+    case 270:
+      return Offset(y / h, (w - x) / w);
+    default:
+      return Offset(x / w, y / h);
+  }
+}
+
+bool _portrait(CameraSession c) => c.sensorOrientation % 180 == 90;
+
 class _Viewfinder extends StatelessWidget {
-  const _Viewfinder({required this.state});
+  const _Viewfinder({required this.state, required this.compact});
   final AppState state;
+  final bool compact;
 
   @override
   Widget build(BuildContext context) {
     final cam = state.camera;
-    final h = MediaQuery.sizeOf(context).height * 0.36;
+    final h = MediaQuery.sizeOf(context).height * (compact ? 0.28 : 0.4);
     return ClipRRect(
       borderRadius: BorderRadius.circular(20),
       child: Container(
@@ -116,20 +138,17 @@ class _Viewfinder extends StatelessWidget {
                     ? const CircularProgressIndicator()
                     : Icon(Icons.videocam_off_outlined, size: 48, color: Colors.white.withValues(alpha: 0.3)))
             : Center(
-                child: RotatedBox(
-                  quarterTurns: (cam.sensorOrientation ~/ 90) % 4,
-                  child: AspectRatio(
-                    aspectRatio: cam.width / cam.height,
-                    child: LayoutBuilder(builder: (context, box) {
-                      return GestureDetector(
-                        onTapUp: (d) => _tap(d.localPosition, box.biggest, cam),
-                        child: Stack(fit: StackFit.expand, children: [
-                          Texture(textureId: cam.textureId),
-                          CustomPaint(painter: _TrackPainter(state.tracks, cam, state.focusTrack, Theme.of(context).colorScheme.primary)),
-                        ]),
-                      );
-                    }),
-                  ),
+                child: AspectRatio(
+                  aspectRatio: _portrait(cam) ? cam.height / cam.width : cam.width / cam.height,
+                  child: LayoutBuilder(builder: (context, box) {
+                    return GestureDetector(
+                      onTapUp: (d) => _tap(d.localPosition, box.biggest, cam),
+                      child: Stack(fit: StackFit.expand, children: [
+                        Texture(textureId: cam.textureId),
+                        CustomPaint(painter: _TrackPainter(state.tracks, cam, state.focusTrack, Theme.of(context).colorScheme.primary)),
+                      ]),
+                    );
+                  }),
                 ),
               ),
       ),
@@ -137,18 +156,17 @@ class _Viewfinder extends StatelessWidget {
   }
 
   void _tap(Offset p, Size size, CameraSession cam) {
-    final sx = cam.width / size.width, sy = cam.height / size.height;
-    final x = p.dx * sx, y = p.dy * sy;
     TrackInfo? best;
     var bd = double.infinity;
     for (final t in state.tracks) {
-      final d = (t.x - x) * (t.x - x) + (t.y - y) * (t.y - y);
+      final v = _toView(t.x, t.y, cam);
+      final d = (Offset(v.dx * size.width, v.dy * size.height) - p).distance;
       if (d < bd) {
         bd = d;
         best = t;
       }
     }
-    if (best != null && sqrt(bd) < 120) state.setFocus(best.id);
+    if (best != null && bd < 48) state.setFocus(best.id);
   }
 }
 
@@ -161,15 +179,15 @@ class _TrackPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    final sx = size.width / cam.width, sy = size.height / cam.height;
     for (final t in tracks) {
-      final c = Offset(t.x * sx, t.y * sy);
+      final v = _toView(t.x, t.y, cam);
+      final c = Offset(v.dx * size.width, v.dy * size.height);
       final locked = t.framesOk > 0;
       final paint = Paint()
         ..style = PaintingStyle.stroke
         ..strokeWidth = t.id == focus ? 3 : 1.5
         ..color = locked ? color : (t.receiving ? Colors.lightBlueAccent : Colors.white70);
-      const r = 18.0;
+      const r = 16.0;
       canvas.drawRRect(RRect.fromRectAndRadius(Rect.fromCenter(center: c, width: r * 2, height: r * 2), const Radius.circular(6)), paint);
       if (t.on) canvas.drawCircle(c, 3, Paint()..color = color);
       if (t.receiving) {
@@ -179,6 +197,14 @@ class _TrackPainter extends CustomPainter {
               ..strokeWidth = 3
               ..color = Colors.lightBlueAccent);
       }
+      final tp = TextPainter(
+        text: TextSpan(
+          text: t.sender != null ? 'ID ${t.sender}' : '#${t.id}',
+          style: TextStyle(color: paint.color, fontSize: 11, fontWeight: FontWeight.w600),
+        ),
+        textDirection: TextDirection.ltr,
+      )..layout();
+      tp.paint(canvas, c + Offset(-tp.width / 2, r + 4));
     }
   }
 
@@ -220,7 +246,7 @@ class _TrackChip extends StatelessWidget {
                 t.receiving
                     ? 'receiving ${(t.progress * 100).round()}%'
                     : t.chipRate > 0
-                        ? '${t.chipRate.toStringAsFixed(0)} Hz ${t.modulation == modPpm4 ? 'PPM' : 'MAN'} · ${t.framesOk} ok'
+                        ? '${t.chipRate.toStringAsFixed(1)} Hz ${t.modulation == modPpm4 ? 'PPM' : 'MAN'} · ${t.framesOk} ok'
                         : 'contrast ${t.contrast.round()}',
                 style: TextStyle(fontSize: 11, color: cs.onSurfaceVariant),
               ),
@@ -247,7 +273,7 @@ class _CameraControls extends StatelessWidget {
     final isoR = cam?.isoRange ?? const [100, 3200];
     final expIdx = _exposures.indexWhere((e) => e >= s.exposureNs).clamp(0, _exposures.length - 1);
     return Card(
-      margin: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+      margin: const EdgeInsets.only(bottom: 8),
       child: Padding(
         padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
         child: Column(children: [

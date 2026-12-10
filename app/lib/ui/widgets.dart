@@ -102,9 +102,9 @@ class ChatBubble extends StatelessWidget {
     final e = entry;
     final t = TimeOfDay.fromDateTime(e.time).format(context);
     final meta = <String>[
-      e.outgoing ? 'you · ID ${e.sender}' : 'ID ${e.sender}',
+      e.outgoing ? 'you · ID ${e.sender}' : (e.sender < 0 ? 'light #${e.trackId}' : 'ID ${e.sender}'),
       t,
-      if (e.chipRate > 0) '${e.chipRate.toStringAsFixed(0)} Hz ${modName(e.modulation)}',
+      if (e.modulation == modMorse) 'Morse' else if (e.chipRate > 0) '${e.chipRate.toStringAsFixed(1)} Hz ${modName(e.modulation)}',
       if (e.corrected > 0) 'fixed ${e.corrected}',
       if (e.fountain) '${e.frames} pkts',
     ];
