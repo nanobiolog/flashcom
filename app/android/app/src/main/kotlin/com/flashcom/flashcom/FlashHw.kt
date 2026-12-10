@@ -1,6 +1,8 @@
 package com.flashcom.flashcom
 
+import android.Manifest
 import android.app.Activity
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -21,6 +23,18 @@ class FlashHw(private val activity: Activity, engine: FlutterEngine) : MethodCha
     private val player = LightPlayer(emit)
     private val camera = CameraRx(activity, engine.renderer, emit)
     private val usb = UsbSerialLink(activity, emit)
+    private var pendingPermission: MethodChannel.Result? = null
+
+    companion object {
+        const val REQ_CAMERA = 4711
+    }
+
+    fun onPermissionResult(requestCode: Int, grantResults: IntArray) {
+        if (requestCode != REQ_CAMERA) return
+        val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+        pendingPermission?.success(granted)
+        pendingPermission = null
+    }
 
     init {
         MethodChannel(engine.dartExecutor.binaryMessenger, "flashcom/hw").setMethodCallHandler(this)
@@ -46,6 +60,16 @@ class FlashHw(private val activity: Activity, engine: FlutterEngine) : MethodCha
                     "torchMaxStrength" to TorchLight.maxStrength(activity),
                     "cameras" to camera.listCameras(),
                 ))
+
+                "requestCamera" -> {
+                    if (activity.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                        result.success(true)
+                    } else {
+                        pendingPermission?.success(false)
+                        pendingPermission = result
+                        activity.requestPermissions(arrayOf(Manifest.permission.CAMERA), REQ_CAMERA)
+                    }
+                }
 
                 "torchPlay" -> {
                     val runs = call.argument<IntArray>("runs") ?: throw IllegalArgumentException("runs")

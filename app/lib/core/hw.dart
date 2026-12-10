@@ -66,6 +66,8 @@ class Hw {
 
   late final Stream<Map> events = _ev.receiveBroadcastStream().map((e) => e as Map).asBroadcastStream();
 
+  Future<bool> requestCamera() async => await _ch.invokeMethod('requestCamera') as bool? ?? false;
+
   Future<DeviceInfo> deviceInfo() async => DeviceInfo(await _ch.invokeMethod('deviceInfo') as Map);
 
   Future<void> torchPlay(Int32List runs, {bool loop = false, int loopGapMs = 0, int strength = 0, bool viaSession = false}) =>

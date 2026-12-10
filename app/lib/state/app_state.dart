@@ -4,7 +4,6 @@ import 'dart:math';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/widgets.dart';
-import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../core/ffi.dart';
@@ -395,10 +394,7 @@ class AppState extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   // ---------------- receive ----------------
-  Future<bool> ensureCameraPermission() async {
-    final s = await Permission.camera.request();
-    return s.isGranted;
-  }
+  Future<bool> ensureCameraPermission() => Hw.instance.requestCamera();
 
   Future<void> startCamera({bool wholeFrame = false}) async {
     if (core == null || cameraBusy) return;

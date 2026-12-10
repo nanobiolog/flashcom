@@ -11,6 +11,11 @@ class MainActivity : FlutterActivity() {
         hw = FlashHw(this, flutterEngine)
     }
 
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        hw?.onPermissionResult(requestCode, grantResults)
+    }
+
     override fun onDestroy() {
         hw?.dispose()
         hw = null
