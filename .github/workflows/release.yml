@@ -41,6 +41,7 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+          cache: gradle
       - uses: subosito/flutter-action@v2
         with:
           channel: stable
@@ -70,9 +71,10 @@ jobs:
         run: |
           TAG="${{ github.event.inputs.tag || github.ref_name }}"
           NAME="${TAG#v}"
+          retry() { for i in 1 2 3; do "$@" && return 0; echo "retry $i"; sleep $((i * 30)); done; return 1; }
           flutter pub get
-          flutter build apk --release --split-per-abi --build-name "$NAME" --build-number ${{ github.run_number }}
-          flutter build apk --release --build-name "$NAME" --build-number ${{ github.run_number }}
+          retry flutter build apk --release --split-per-abi --build-name "$NAME" --build-number ${{ github.run_number }}
+          retry flutter build apk --release --build-name "$NAME" --build-number ${{ github.run_number }}
           mkdir -p ../dist
           cp build/app/outputs/flutter-apk/app-release.apk ../dist/flashcom-$TAG-universal.apk
           for abi in arm64-v8a armeabi-v7a x86_64; do

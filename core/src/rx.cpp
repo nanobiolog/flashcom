@@ -239,9 +239,11 @@ class Demod {
 
  private:
   void anchor(int level) {
-    double tc = (level == 0) ? t_ - bias_ : t_ + bias_;
+    (void)level;
+    double tc = t_;
     ref_ = tc;
     T_ = T0_;
+    bias_ = 0;  // bias learned while locked onto something else is meaningless here
     anchored_ = true;
   }
 
@@ -344,7 +346,17 @@ class Binarizer {
       }
     }
     float hyst = std::max(contrast * 0.1f, 2.0f * mad_);
-    if (contrast < min_contrast || contrast < 5.5f * mad_ || n_mad_ < 8) {
+    // Bimodality: on/off light puts few samples in the middle band, noise puts most there.
+    int mid = 0;
+    if (contrast > 0) {
+      float a = lo + 0.3f * contrast, b = hi - 0.3f * contrast;
+      for (auto& sm : win_) mid += (sm.second > a && sm.second < b);
+    }
+    bool bimodal = mid <= (int)(0.3 * win_.size());
+    // open needs a clean two-level signal; once open, only a real loss of contrast closes it
+    if (open_) open_ = contrast >= min_contrast && contrast >= 3.0f * mad_;
+    else open_ = contrast >= min_contrast && contrast >= 4.0f * mad_ && n_mad_ >= 8 && bimodal;
+    if (!open_) {
       valid_ = false;
       state = 0;
       prev_t_ = t;
@@ -383,6 +395,7 @@ class Binarizer {
   float prev_v_ = 0;
   float mad_ = 0;
   int n_mad_ = 0;
+  bool open_ = false;
 };
 
 struct Track {

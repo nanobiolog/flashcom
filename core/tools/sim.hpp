@@ -11,6 +11,19 @@
 
 namespace sim {
 
+// Portable RNG helpers: std::*_distribution output differs between standard
+// libraries, which would make tests platform dependent.
+struct Rng {
+  explicit Rng(uint32_t seed) : g(seed) {}
+  std::mt19937 g;
+  double uniform() { return (g() + 0.5) / 4294967296.0; }
+  double uniform(double a, double b) { return a + (b - a) * uniform(); }
+  double normal(double sigma) {
+    double u1 = uniform(), u2 = uniform();
+    return sigma * std::sqrt(-2.0 * std::log(u1)) * std::cos(6.283185307179586 * u2);
+  }
+};
+
 struct Channel {
   double fps = 60;
   double exposure_ms = 2;      // integration time per frame
@@ -27,8 +40,8 @@ struct Channel {
 
 // Light edges (absolute µs) after torch latency/jitter. Returns intervals [on_start, on_end).
 inline std::vector<std::pair<double, double>> light_intervals(const std::vector<int32_t>& runs,
-                                                              const Channel& c, std::mt19937& rng) {
-  std::uniform_real_distribution<double> jit(-c.jitter_ms * 1000, c.jitter_ms * 1000);
+                                                              const Channel& c, Rng& rng) {
+  auto jit = [&](Rng& r) { return r.uniform(-c.jitter_ms * 1000, c.jitter_ms * 1000); };
   std::vector<std::pair<double, double>> on;
   double t = c.start_offset_ms * 1000;
   double prev_end = 0;
@@ -62,9 +75,7 @@ inline double coverage(const std::vector<std::pair<double, double>>& on, size_t&
 
 // Feed a single-track photometer stream into rx. Returns number of samples.
 inline int run_samples(fc_rx* rx, int track, const std::vector<int32_t>& runs, const Channel& c) {
-  std::mt19937 rng(c.seed);
-  std::normal_distribution<double> noise(0, c.noise);
-  std::uniform_real_distribution<double> u(0, 1);
+  Rng rng(c.seed);
   auto on = light_intervals(runs, c, rng);
   double end = total_us(runs, c);
   double period = 1e6 / c.fps;
@@ -72,8 +83,8 @@ inline int run_samples(fc_rx* rx, int track, const std::vector<int32_t>& runs, c
   int n = 0;
   for (double t = 0; t < end; t += period) {
     double a = t, b = t + c.exposure_ms * 1000;
-    double v = c.background + c.amplitude * coverage(on, hint, a, b) + noise(rng);
-    if (u(rng) < c.drop_prob) continue;
+    double v = c.background + c.amplitude * coverage(on, hint, a, b) + rng.normal(c.noise);
+    if (rng.uniform() < c.drop_prob) continue;
     v = std::max(0.0, std::min(255.0, v));
     fc_rx_process_sample(rx, track, (float)v, (int64_t)(t * 1000) + 1000000000LL);
     n++;
@@ -89,14 +100,12 @@ struct Emitter {
 
 // Render frames with several point lights; feed rx->process_frame.
 inline int run_frames(fc_rx* rx, std::vector<Emitter>& em, int w, int h, const Channel& cam) {
-  std::mt19937 rng(cam.seed);
-  std::normal_distribution<double> noise(0, cam.noise);
-  std::uniform_real_distribution<double> u(0, 1);
+  Rng rng(cam.seed);
   std::vector<std::vector<std::pair<double, double>>> ons;
   std::vector<size_t> hints(em.size(), 0);
   double end = 0;
   for (auto& e : em) {
-    std::mt19937 r2(e.ch.seed);
+    Rng r2(e.ch.seed);
     ons.push_back(light_intervals(e.runs, e.ch, r2));
     end = std::max(end, total_us(e.runs, e.ch));
   }
@@ -104,8 +113,8 @@ inline int run_frames(fc_rx* rx, std::vector<Emitter>& em, int w, int h, const C
   double period = 1e6 / cam.fps;
   int n = 0;
   for (double t = 0; t < end; t += period) {
-    if (u(rng) < cam.drop_prob) continue;
-    for (auto& p : img) p = (uint8_t)std::max(0.0, std::min(255.0, cam.background + noise(rng)));
+    if (rng.uniform() < cam.drop_prob) continue;
+    for (auto& p : img) p = (uint8_t)std::max(0.0, std::min(255.0, cam.background + rng.normal(cam.noise)));
     for (size_t k = 0; k < em.size(); k++) {
       double cov = coverage(ons[k], hints[k], t, t + cam.exposure_ms * 1000);
       if (cov <= 0) continue;

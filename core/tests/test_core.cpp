@@ -216,6 +216,7 @@ TEST_CASE("calibration ladder decodes up to the camera limit") {
     REQUIRE((m.flags & FC_FLAG_CALIB) != 0);
     ok[m.data[0]]++;
   }
+  INFO("ok=" << ok[0] << "," << ok[1] << "," << ok[2] << "," << ok[3] << "," << ok[4] << "," << ok[5]);
   CHECK(ok[0] == 2);
   CHECK(ok[1] == 2);
   CHECK(ok[2] == 2);
@@ -276,4 +277,43 @@ TEST_CASE("too long messages are rejected for single frames") {
   std::vector<int32_t> runs(fc_runs_capacity((int)big.size()));
   CHECK(fc_build_message(&p, nullptr, nullptr, (const uint8_t*)big.data(), (int)big.size(), runs.data(),
                          (int)runs.size()) == FC_ERR_TOO_LONG);
+}
+
+TEST_CASE("morse decoding is robust across noise realisations") {
+  std::vector<int32_t> runs(4096);
+  int n = fc_build_morse("SOS HELP 42", 8, runs.data(), (int)runs.size());
+  runs.resize(n);
+  int ok = 0;
+  for (uint32_t seed = 1; seed <= 40; seed++) {
+    fc_rx* rx = fc_rx_create(nullptr);
+    sim::Channel c;
+    c.fps = 30;
+    c.seed = seed;
+    sim::run_samples(rx, 1, runs, c);
+    fc_track_info ti[4];
+    if (fc_rx_get_tracks(rx, ti, 4) == 1 && std::string(ti[0].morse).find("SOS HELP 42") != std::string::npos) ok++;
+    fc_rx_destroy(rx);
+  }
+  CHECK(ok >= 36);
+}
+
+TEST_CASE("calibration ladder is robust across noise realisations") {
+  float rates[] = {10, 15, 20, 30};
+  std::vector<int32_t> runs(200000);
+  int n = fc_build_calib(rates, 4, 2, FC_MOD_MANCHESTER, 1, 300, runs.data(), (int)runs.size());
+  runs.resize(n);
+  int ok = 0;
+  for (uint32_t seed = 1; seed <= 10; seed++) {
+    sim::Channel c;
+    c.fps = 60;
+    c.jitter_ms = 1;
+    c.seed = seed;
+    fc_rx* rx = fc_rx_create(nullptr);
+    sim::run_samples(rx, 1, runs, c);
+    std::vector<fc_message> ms;
+    drain(rx, &ms);
+    ok += (int)ms.size();
+    fc_rx_destroy(rx);
+  }
+  CHECK(ok >= 76);  // 80 frames sent in total
 }
