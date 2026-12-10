@@ -1,0 +1,100 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to (re)build, e.g. v0.1.0
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  firmware:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install platformio
+      - name: Build all boards
+        run: |
+          pio run -d firmware/esp32 -e esp32dev -e esp32s3 -e esp32c3
+          mkdir -p dist
+          for env in esp32dev esp32s3 esp32c3; do
+            cp firmware/esp32/.pio/build/$env/firmware.bin dist/flashcom-firmware-$env.bin
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware
+          path: dist/*.bin
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: 3.44.6
+          cache: true
+      - name: Core tests
+        run: |
+          cmake -S core -B core/build -DCMAKE_BUILD_TYPE=Release
+          cmake --build core/build -j
+          ctest --test-dir core/build --output-on-failure
+      - name: Release keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "FLASHCOM_KEYSTORE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+          else
+            echo "::warning::KEYSTORE_B64 secret missing - APKs will be signed with a debug key"
+          fi
+      - name: Build APKs
+        working-directory: app
+        env:
+          FLASHCOM_KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          FLASHCOM_KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          FLASHCOM_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          NAME="${TAG#v}"
+          flutter pub get
+          flutter build apk --release --split-per-abi --build-name "$NAME" --build-number ${{ github.run_number }}
+          flutter build apk --release --build-name "$NAME" --build-number ${{ github.run_number }}
+          mkdir -p ../dist
+          cp build/app/outputs/flutter-apk/app-release.apk ../dist/flashcom-$TAG-universal.apk
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            cp build/app/outputs/flutter-apk/app-$abi-release.apk ../dist/flashcom-$TAG-$abi.apk
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apks
+          path: dist/*.apk
+
+  publish:
+    needs: [firmware, android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: cd dist && sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: dist/*

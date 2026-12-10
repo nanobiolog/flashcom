@@ -1,0 +1,14 @@
+# build outputs
+core/build/
+firmware/esp32/.pio/
+dist/
+.DS_Store
+*.iml
+.idea/
+.vscode/
+
+# signing material - never commit
+*.jks
+*.keystore
+key.properties
+app/android/key.properties

@@ -1,0 +1,128 @@
+// Optical channel simulator: TX run schedule -> torch with latency/jitter ->
+// camera exposure integration, noise, frame drops -> luma samples / frames.
+#pragma once
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <random>
+#include <vector>
+
+#include "flashcom.h"
+
+namespace sim {
+
+struct Channel {
+  double fps = 60;
+  double exposure_ms = 2;      // integration time per frame
+  double on_latency_ms = 8;    // torch turn-on latency
+  double off_latency_ms = 4;   // torch turn-off latency
+  double jitter_ms = 2;        // uniform +- jitter on each edge
+  double background = 12;      // luma when off
+  double amplitude = 120;      // luma added when on
+  double noise = 3;            // gaussian sigma
+  double drop_prob = 0;        // probability a camera frame is lost
+  double start_offset_ms = 137;
+  uint32_t seed = 1;
+};
+
+// Light edges (absolute µs) after torch latency/jitter. Returns intervals [on_start, on_end).
+inline std::vector<std::pair<double, double>> light_intervals(const std::vector<int32_t>& runs,
+                                                              const Channel& c, std::mt19937& rng) {
+  std::uniform_real_distribution<double> jit(-c.jitter_ms * 1000, c.jitter_ms * 1000);
+  std::vector<std::pair<double, double>> on;
+  double t = c.start_offset_ms * 1000;
+  double prev_end = 0;
+  for (int32_t r : runs) {
+    double d = std::abs((double)r);
+    if (r > 0) {
+      double s = t + c.on_latency_ms * 1000 + jit(rng);
+      double e = t + d + c.off_latency_ms * 1000 + jit(rng);
+      s = std::max(s, prev_end);
+      if (e > s) on.emplace_back(s, e), prev_end = e;
+    }
+    t += d;
+  }
+  return on;
+}
+
+inline double total_us(const std::vector<int32_t>& runs, const Channel& c) {
+  double t = c.start_offset_ms * 1000;
+  for (int32_t r : runs) t += std::abs((double)r);
+  return t + 500000;
+}
+
+// fraction of [a,b) covered by intervals (intervals sorted)
+inline double coverage(const std::vector<std::pair<double, double>>& on, size_t& hint, double a, double b) {
+  while (hint < on.size() && on[hint].second <= a) hint++;
+  double cov = 0;
+  for (size_t i = hint; i < on.size() && on[i].first < b; i++)
+    cov += std::max(0.0, std::min(b, on[i].second) - std::max(a, on[i].first));
+  return cov / (b - a);
+}
+
+// Feed a single-track photometer stream into rx. Returns number of samples.
+inline int run_samples(fc_rx* rx, int track, const std::vector<int32_t>& runs, const Channel& c) {
+  std::mt19937 rng(c.seed);
+  std::normal_distribution<double> noise(0, c.noise);
+  std::uniform_real_distribution<double> u(0, 1);
+  auto on = light_intervals(runs, c, rng);
+  double end = total_us(runs, c);
+  double period = 1e6 / c.fps;
+  size_t hint = 0;
+  int n = 0;
+  for (double t = 0; t < end; t += period) {
+    double a = t, b = t + c.exposure_ms * 1000;
+    double v = c.background + c.amplitude * coverage(on, hint, a, b) + noise(rng);
+    if (u(rng) < c.drop_prob) continue;
+    v = std::max(0.0, std::min(255.0, v));
+    fc_rx_process_sample(rx, track, (float)v, (int64_t)(t * 1000) + 1000000000LL);
+    n++;
+  }
+  return n;
+}
+
+struct Emitter {
+  std::vector<int32_t> runs;
+  float x, y;   // position in frame
+  Channel ch;
+};
+
+// Render frames with several point lights; feed rx->process_frame.
+inline int run_frames(fc_rx* rx, std::vector<Emitter>& em, int w, int h, const Channel& cam) {
+  std::mt19937 rng(cam.seed);
+  std::normal_distribution<double> noise(0, cam.noise);
+  std::uniform_real_distribution<double> u(0, 1);
+  std::vector<std::vector<std::pair<double, double>>> ons;
+  std::vector<size_t> hints(em.size(), 0);
+  double end = 0;
+  for (auto& e : em) {
+    std::mt19937 r2(e.ch.seed);
+    ons.push_back(light_intervals(e.runs, e.ch, r2));
+    end = std::max(end, total_us(e.runs, e.ch));
+  }
+  std::vector<uint8_t> img((size_t)w * h);
+  double period = 1e6 / cam.fps;
+  int n = 0;
+  for (double t = 0; t < end; t += period) {
+    if (u(rng) < cam.drop_prob) continue;
+    for (auto& p : img) p = (uint8_t)std::max(0.0, std::min(255.0, cam.background + noise(rng)));
+    for (size_t k = 0; k < em.size(); k++) {
+      double cov = coverage(ons[k], hints[k], t, t + cam.exposure_ms * 1000);
+      if (cov <= 0) continue;
+      // small gaussian spot, radius ~1.5 px
+      for (int dy = -3; dy <= 3; dy++)
+        for (int dx = -3; dx <= 3; dx++) {
+          int x = (int)em[k].x + dx, y = (int)em[k].y + dy;
+          if (x < 0 || y < 0 || x >= w || y >= h) continue;
+          double g = std::exp(-(dx * dx + dy * dy) / (2 * 1.5 * 1.5));
+          double v = img[(size_t)y * w + x] + em[k].ch.amplitude * cov * g;
+          img[(size_t)y * w + x] = (uint8_t)std::min(255.0, v);
+        }
+    }
+    fc_rx_process_frame(rx, img.data(), w, h, w, (int64_t)(t * 1000) + 1000000000LL);
+    n++;
+  }
+  return n;
+}
+
+}  // namespace sim
