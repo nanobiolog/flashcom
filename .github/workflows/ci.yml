@@ -71,4 +71,4 @@ jobs:
           path: ~/.platformio
           key: pio-${{ hashFiles('firmware/esp32/platformio.ini') }}
       - run: pip install platformio
-      - run: pio run -d firmware/esp32
+      - run: pio run -d firmware/esp32 -e esp32dev -e esp32s3 -e esp32c3
